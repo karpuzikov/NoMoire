@@ -1,5 +1,9 @@
 # Scan Moiré Removal
 
+**Version: 0.16.1 - Under construction ⚠️**
+
+Download [Scan Moire Removal v0.16.01.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.16.01.pyw) and double-click it. Windows, Python 3.11 or newer.
+
 Finds out which moiré pattern a scan has, then applies the descreen made for that pattern to the whole picture.
 
 1. **Detect.** The page is searched for repeating patterns that return across it.
@@ -20,21 +24,23 @@ Finds out which moiré pattern a scan has, then applies the descreen made for th
 
 **Not processed, no file written:** scans with no moiré, with dots too faint to see, with dots only in small spots such as a logo (tick "Clean it anyway" to clean those), and with an unknown pattern.
 
-**Unknown pattern:** the program says so and offers "Save pattern report…". Folder and command-line runs save `NAME_moire-report.zip` by themselves. Send that file to Claude to have the pattern added. It holds sample crops, their spectra, a small overview and the measurements.
+**Unknown pattern:** the program says so and offers "Save pattern report…". Runs over several scans and command-line runs save `NAME_moire-report.zip` by themselves. Send that file to Claude to have the pattern added. It holds sample crops, their spectra, a small overview and the measurements.
 
-**Start:** double-click `Scan Moire Removal.pyw`; the whole program is in that one file. Needs Python 3.11 or newer. The first start installs the rest in a `.venv` folder beside it, including PyTorch (a large download) for Reverse print. If you move the file, move `.venv` with it or it is installed again.
+**Start:** the whole program is in that one file, which can be anywhere. The first start installs what it needs, including PyTorch (a large download) for Reverse print. Everything of its own is in `Documents/Karpuzikov Tools/Scan Moire Removal`: packages in `dependencies`, one log for each run in `logs`, and `settings.ini`.
 
-**Window:** select or drop scans, choose Filter (the default), Reverse print or both, and press "Remove moiré". With one scan, you choose above the picture what is on each side of the line: the original or either result. The line goes where you click. Drag with the right button to move the picture.
+**Window:** select or drop scans, choose Filter (the default), Reverse print or both, and press "Remove moiré". With one scan, you choose above the picture what is on each side of the line: the original or either result. The line goes where you click. Drag with the right button to move the picture, turn the wheel to zoom, double-click for 100%. Keys: arrows move the line, Shift and arrows the picture, `+` and `-` zoom, `0` fits, `1` is 100%, Esc stops. With several scans, a list shows the state of each. The folder button before a file or folder opens its place, and “Open log” opens the log of the last run.
 
-**Drag and drop:** one scan, several scans, one folder, several folders, or a mix of them, on the window or on the program file. One scan opens for comparing; more are cleaned and saved one after the other. Only the scans directly in a folder are used, not those in its subfolders. With "Process dropped files at once" ticked, everything you drop is cleaned and saved without another click.
+**Drag and drop:** one scan, several scans, one folder, several folders, or a mix of them, on the window or on the program file. One scan opens for comparing; more are cleaned one after the other. Only the scans directly in a folder are used, not those in its subfolders. With "Process dropped files at once" ticked, everything you drop is cleaned without pressing "Remove moiré".
 
-**Where results go:** into a `clean` subfolder beside each scan, into the same folder as the scan, or into one folder that you pick. If scans from different folders have the same name, a picked folder gets a subfolder for each, so that none replaces another. The choice and the check mark are remembered.
+**Where results go:** into a `clean` subfolder beside each scan, into the same folder as the scan, or into one folder that you pick. If scans from different folders have the same name, a picked folder gets a subfolder for each, so that none replaces another. With “Save right away” ticked, every result is saved as soon as it is ready. Without it nothing is saved until you press a button of Step 4. The choices are remembered.
 
 **File names:** `_clean_filter` is added for the Filter mode and `_clean_reverse` for Reverse print.
 
-**Command line:** `python "Scan Moire Removal.pyw" scan.jpg` or `python "Scan Moire Removal.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
+**Command line:** `python "Scan Moire Removal v0.16.01.pyw" scan.jpg` or `python "Scan Moire Removal v0.16.01.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
 
-**Tests:** `pip install pytest`, then `python -m pytest`. **Build the one file:** `python build.py`.
+**Tests:** `pip install pytest`, then `python -m pytest`. `python tests/visual_check.py FOLDER` takes and checks screenshots of every state of the window. **Build the one file:** `python build.py`.
+
+**Before changing anything:** read [CONTINUITY.md](CONTINUITY.md), [RULES.md](RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md) and [UI_UX_RULES.md](UI_UX_RULES.md).
 
 **Adding a type:** recognise it in `descreen/patterns.py`, add its algorithm to `ALGORITHMS` in `descreen/engine.py`, and add an example to the tests.
 

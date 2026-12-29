@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import engine, files, patterns, report
+from . import engine, files, patterns, places, report
 
 
 def main(argv: list[str]) -> int:
@@ -27,7 +27,12 @@ def main(argv: list[str]) -> int:
     settings = engine.Settings(args.strength, args.sharpen, "reverse" if args.reverse else "filter")
 
     paths = [p for item in args.inputs for p in (files.scans_in(item) if item.is_dir() else [item])]
-    failed = 0
+    failed, log = 0, places.Log("run")
+    log.write(f"Command line: {settings}, force {args.force}, {len(paths)} scans")
+
+    def tell(text, where=sys.stdout):
+        log.write(text)
+        print(text, file=where)
     for path in paths:
         start = time.perf_counter()
         try:
@@ -45,10 +50,13 @@ def main(argv: list[str]) -> int:
                 note += f" UNKNOWN PATTERN: send {extra.name} to Claude to have it added."
         except (OSError, ValueError, RuntimeError) as error:
             failed += 1
-            print(f"{path.name}: failed, {error}", file=sys.stderr)
+            tell(f"{path.name}: failed, {places.reason(error)}", sys.stderr)
             continue
-        print(f"{path.name}{f' -> {target.name}' if changed else ''} ({time.perf_counter() - start:.1f} s). "
+        tell(f"{path.name}{f' -> {target.name}' if changed else ''} ({time.perf_counter() - start:.1f} s). "
               f"{pattern.describe()}.{note}")
     if not paths:
-        print("No scans found.", file=sys.stderr)
+        tell("No scans found.", sys.stderr)
+    log.close()
+    if log.problem:
+        print(f"No log was written: {log.problem}", file=sys.stderr)
     return 1 if failed or not paths else 0

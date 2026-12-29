@@ -1,6 +1,7 @@
 """Scan Moiré Removal, the whole program in one file. Double-click it to start.
 
-It keeps its Python packages in a .venv folder beside it and installs them on the first start.
+It keeps its Python packages, logs and settings in Documents/Karpuzikov Tools/Scan Moire Removal
+and installs the packages on the first start.
 The parts of the program follow below as text; they are put together by build.py.
 """
 import importlib.util
@@ -11,7 +12,6 @@ from importlib.abc import InspectLoader, MetaPathFinder
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-HOME = HERE.parent / ".venv"
 WINDOWS = os.name == "nt"
 REQUIREMENTS = {REQUIREMENTS}
 PARTS = {}
@@ -30,6 +30,12 @@ class Parts(MetaPathFinder, InspectLoader):
 
     def get_source(self, name):
         return PARTS[name]
+
+
+sys.meta_path.insert(0, Parts())
+from descreen import places  # noqa: E402
+
+HOME = places.data() / "dependencies"
 
 
 def python(windowed=False) -> Path:
@@ -59,16 +65,19 @@ def tell(message):
 
 def install() -> bool:
     """Runs in a window of its own that shows the progress. False if the program cannot start."""
-    pip = [str(python()), "-m", "pip", "install"]
+    log = places.Log("startup")
+    pip = [str(python()), "-m", "pip", "install", *(["--log", str(log.path)] if log.path else [])]
     try:
         if read("installed.txt").split() != REQUIREMENTS or not python().exists():
             print("Installing what the program needs. This takes a few minutes.", flush=True)
             if not python().exists():
+                HOME.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run([sys.executable, "-m", "venv", str(HOME)], check=True)
             subprocess.run([*pip, *REQUIREMENTS], check=True)
             (HOME / "installed.txt").write_text("\n".join(REQUIREMENTS) + "\n")
     except (OSError, subprocess.CalledProcessError) as error:
-        print(f"\nInstallation failed: {error}\nCheck the internet connection and start the program again.")
+        log.write(f"Installation failed: {error}")
+        print(f"\nInstallation failed: {places.reason(error)}\nCheck the internet connection and start the program again.")
         return False
     if not read("torch.txt"):
         from shutil import which
@@ -84,10 +93,15 @@ def install() -> bool:
 
 def start(arguments) -> int:
     """The program itself, inside its own Python."""
-    sys.meta_path.insert(0, Parts())
     if arguments[:1] == ["--window"] or not arguments:
-        from descreen.app import run
-        return run(arguments[1:])
+        try:
+            from descreen.app import run
+            return run(arguments[1:])
+        except Exception as error:      # there is no console that could show it
+            import traceback
+            places.Log("startup").write(traceback.format_exc())
+            tell(f"The program could not start: {places.reason(error)}")
+            return 1
     from descreen.cli import main
     return main(arguments)
 

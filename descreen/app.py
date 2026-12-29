@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import re
+import shutil
 import sys
 import time
+import traceback
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                               QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame,
+                               QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+                               QScrollArea, QSlider, QStackedWidget, QToolTip, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import __version__, card, engine, files, patterns, report, reverse
+from . import __version__, card, engine, files, patterns, places, report, reverse
 
 FILTER = "Scans (" + " ".join("*" + e for e in files.EXTENSIONS) + ")"
 NAMES = {"original": "Original", "filter": "Filter", "reverse": "Reverse print"}
@@ -28,16 +31,22 @@ QToolTip {{ background: {DARK}; color: {TEXT}; border: 1px solid {RAISED}; }}
 #title {{ font-size: 21px; font-weight: 700; }}
 #small {{ font-size: 12px; color: #94a3b8; }}
 #step {{ font-size: 14px; font-weight: 700; }}
-QPushButton {{ background: {RAISED}; border: none; border-radius: 17px; padding: 0 16px; min-height: 34px;
+QPushButton {{ background: {RAISED}; border: 2px solid transparent; border-radius: 17px; padding: 0 14px; min-height: 30px;
     font-weight: 500; }}
 QPushButton:hover {{ background: #475569; }}
-QPushButton:focus {{ border: 1px solid #818cf8; }}
+QPushButton:focus, #choice QPushButton:focus {{ border-color: #818cf8; }}
+QPushButton:pressed {{ background: {DARK}; }}
 QPushButton:disabled {{ color: #64748b; background: #273449; }}
 #run {{ background: {ACCENT}; color: white; font-weight: 600; }}
-#run:hover {{ background: #6366f1; }}
+#run:hover {{ background: #4338ca; }}
+#run:pressed {{ background: #312e81; }}
+#run:focus {{ border-color: white; }}
 #run:disabled {{ background: #312e81; color: #8b8fc7; }}
+#icon {{ min-height: 24px; max-height: 24px; min-width: 24px; max-width: 24px; padding: 0; border-radius: 14px; }}
+QCheckBox {{ spacing: 8px; padding: 2px; border: 2px solid transparent; border-radius: 6px; }}
+QCheckBox:focus {{ border-color: #818cf8; }}
 #choice {{ background: {DARK}; border-radius: 19px; }}
-#choice QPushButton {{ background: transparent; border-radius: 15px; min-height: 30px; padding: 0 13px; }}
+#choice QPushButton {{ background: transparent; border-radius: 15px; min-height: 26px; padding: 0 11px; }}
 #choice QPushButton:hover:enabled {{ background: {PANEL}; }}
 #choice QPushButton:checked {{ background: {RAISED}; color: white; }}
 #choice QPushButton:disabled {{ color: #526079; }}
@@ -45,6 +54,12 @@ QSlider {{ min-height: 22px; }}
 QSlider::groove:horizontal {{ height: 8px; border-radius: 4px; background: {RAISED}; }}
 QSlider::sub-page:horizontal {{ border-radius: 4px; background: #64748b; }}
 QSlider::handle:horizontal {{ width: 18px; margin: -5px 0; border-radius: 9px; background: {TEXT}; }}
+QSlider::handle:horizontal:focus {{ background: white; border: 3px solid #818cf8; }}
+QTreeWidget {{ background: {DARK}; alternate-background-color: #131d33; border: none; font-size: 13px; }}
+QTreeWidget:focus {{ border: 2px solid #818cf8; }}
+QTreeWidget::item {{ padding: 6px 8px; }}
+QTreeWidget::item:selected {{ background: {RAISED}; color: white; }}
+QHeaderView::section {{ background: {DARK}; color: #94a3b8; border: none; padding: 10px 8px; }}
 QProgressBar {{ height: 8px; border: none; border-radius: 4px; background: {DARK}; }}
 QProgressBar::chunk {{ border-radius: 4px; background: #6366f1; }}
 QScrollBar:vertical {{ width: 8px; background: transparent; }}
@@ -118,22 +133,89 @@ class Choice(QFrame):
 
 
 class CompareView(QWidget):
-    """Two pictures of the same scan, one on each side of a line. The line goes where you click."""
+    """Two pictures of the same scan, one on each side of a line. The line goes where you click.
+
+    Keys: arrows move the line, with Shift the picture; + and - zoom; 0 fits the window, 1 is 100%.
+    """
+    HELP = ("Click or drag: move the line\nRight button: move the picture\nWheel: zoom\n"
+            "Double-click: 100% or fit\nKeys: arrows, Shift and arrows, +, -, 0, 1")
 
     def __init__(self):
         super().__init__()
         self.setMinimumSize(560, 360)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Picture, before and after")
+        self.setAccessibleDescription(self.HELP)
         self.images: dict[str, QImage] = {}
+        self.working = ""               # what is being done right now, shown where its result will appear
         self.split = 0.5
         self.zoom = 0.0  # 0 fits the window
         self.centre = QPointF(0.5, 0.5)
         self._drag = None
         self._scaled: dict = {}
         self.sides = Choice(NAMES, self), Choice(NAMES, self)
-        for side in self.sides:
+        for side, name in zip(self.sides, ("Left of the line", "Right of the line")):
+            side.setAccessibleName(name)
             side.chosen.connect(self.update)
             side.setToolTip("What to show on this side of the line")
             side.hide()
+
+    def tell(self, working: str):
+        if working != self.working:
+            self.working = working
+            self.update()
+
+    def clear(self):
+        """Nothing of an earlier scan stays on screen while another one is read."""
+        self.images = {}
+        self._scaled.clear()
+        for side in self.sides:
+            side.hide()
+        self.update()
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip:
+            middle = QPointF(self.split * self.width(), self.height() / 2)
+            away = QPointF(event.pos()) - middle
+            if len(self.images) > 1 and max(abs(away.x()), abs(away.y())) < 24:
+                QToolTip.showText(event.globalPos(), self.HELP, self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        key, step = event.key(), {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1),
+                                  Qt.Key_Down: (0, 1)}.get(event.key())
+        if not self.images or not (step or key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus, Qt.Key_0, Qt.Key_1)):
+            super().keyPressEvent(event)
+        elif step and event.modifiers() & Qt.ShiftModifier:
+            scale, image = self._scale(), self.images["original"]
+            self.centre = QPointF(min(1, max(0, self.centre.x() + step[0] * 60 / (image.width() * scale))),
+                                  min(1, max(0, self.centre.y() + step[1] * 60 / (image.height() * scale))))
+        elif step:
+            self._move_line(self.split * self.width() + step[0] * self.width() / 50)
+        elif key in (Qt.Key_0, Qt.Key_1):
+            self.zoom = float(key == Qt.Key_1)
+        else:
+            self.zoom = min(16.0, max(0.05, self._scale() * (0.8 if key == Qt.Key_Minus else 1.25)))
+        self.update()
+
+    def _paint_working(self, painter):
+        painter.setClipping(False)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor("#818cf8"), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+        if not self.working:
+            return
+        room = painter.fontMetrics().horizontalAdvance(self.working) + 36
+        pill = QRectF((self.width() - room) / 2, self.height() - 54, room, 34)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(15, 23, 42, 225))
+        painter.drawRoundedRect(pill, 17, 17)
+        painter.setPen(Qt.white)
+        painter.drawText(pill, Qt.AlignCenter, self.working)
 
     def show_scan(self, image: QImage):
         self.images = {"original": image}
@@ -199,7 +281,9 @@ class CompareView(QWidget):
         painter.fillRect(self.rect(), QColor(DARK))
         if not self.images:
             painter.setPen(QColor("#94a3b8"))
-            painter.drawText(self.rect(), Qt.AlignCenter, "Drop scans or folders here")
+            if not self.working:
+                painter.drawText(self.rect(), Qt.AlignCenter, "Drop scans or folders here")
+            self._paint_working(painter)
             return
         scale = self._scale()
         origin = self._origin(scale)
@@ -222,6 +306,7 @@ class CompareView(QWidget):
             for way in (-1, 1):
                 painter.drawPolygon(QPolygonF([QPointF(line + way * x, height / 2 + y)
                                                for x, y in ((4, -6), (12, 0), (4, 6))]))
+        self._paint_working(painter)
 
     def wheelEvent(self, event):
         if not self.images:
@@ -278,17 +363,30 @@ class Job(QThread):
     opened = Signal(object, object, object)
     cleaned = Signal(str, object, float)
     finished_scan = Signal()
-    finished_batch = Signal(int, int, list, list)
+    item = Signal(int, str)                     # a scan of the list and its new state
+    finished_batch = Signal(int, int, int, int)
     failed = Signal(str)
 
     def __init__(self, parent: QObject, settings: engine.Settings | None = None, methods=(), force: bool = False,
-                 scan=None, pattern=None, path: Path | None = None, batch: list[tuple[Path, Path]] | None = None):
+                 scan=None, pattern=None, path: Path | None = None, batch: list[tuple[Path, Path]] | None = None,
+                 unsaved: bool = False):
         super().__init__(parent)
         self.settings, self.methods, self.force = settings, methods, force
         self.scan, self.pattern, self.path = scan, pattern, path
         self.batch = batch              # scans, each with the folder for its results
+        self.unsaved = unsaved          # those folders only keep the results until the person saves them
+        self.made: dict[int, list[Path]] = {}       # the files of each scan of the batch
+        self.log = places.Log("open" if batch is None and scan is None else "run")
 
-    def _clean(self, scan, pattern, label, start=0.0, share=1.0):
+    def end(self, note: str = ""):
+        """Waits for the work to end and closes its log."""
+        self.wait()
+        if note:
+            self.log.write(note)
+        self.log.close()
+        self.deleteLater()
+
+    def _clean(self, scan, pattern, label, start=0.0, share=1.0, item=None):
         """Gives (method, result, seconds) for each chosen method, and each result once."""
         chosen = {m: replace(self.settings, method=m) for m in self.methods}
         used = list(dict.fromkeys(engine.method_used(pattern, s, self.force) for s in chosen.values()))
@@ -301,53 +399,79 @@ class Job(QThread):
                     raise engine.Cancelled
                 self.progress.emit(start + share * (first + part * done), f"{label}{NAMES[method]}…")
             began = time.perf_counter()
+            if item is not None:
+                self.item.emit(item, f"{NAMES[method]}…")
             tell(0.0)
             result = engine.process(scan.pixels, pattern, replace(self.settings, method=method), self.force, tell)
-            yield method, result, time.perf_counter() - began
+            seconds = time.perf_counter() - began
+            where = reverse.device_name() if method == "reverse" else "graphics card" if card.used else "processor"
+            self.log.write("  nothing to remove" if result is scan.pixels else
+                           f"  {NAMES[method]} took {seconds:.1f} s on the {where}")
+            yield method, result, seconds
 
     def run(self):
         try:
+            if self.settings:
+                self.log.write(f"{self.settings}, modes {', '.join(self.methods)}, clean anyway {self.force}")
             if self.batch is not None:
                 self._run_batch()
             elif self.scan is None:
                 self._open()
             else:
+                self.log.write(f"{self.path}: {self.pattern.describe()}")
                 for method, result, seconds in self._clean(self.scan, self.pattern, ""):
                     self.cleaned.emit(method, result, seconds)
                 self.finished_scan.emit()
         except engine.Cancelled:
             pass
         except Exception as error:  # shown to the person instead of closing the window
-            self.failed.emit(str(error) or type(error).__name__)
+            self.log.write(traceback.format_exc())
+            self.failed.emit(places.reason(error))
 
     def _open(self):
         self.progress.emit(0.0, "Reading the scan…")
         card.wake()
         scan = files.load(self.path)
         self.progress.emit(0.5, "Looking for a moiré pattern…")
-        self.opened.emit(self.path, scan, patterns.detect(scan.pixels, scan.dpi))
+        pattern = patterns.detect(scan.pixels, scan.dpi)
+        self.log.write(f"{self.path}: {scan.pixels.shape}, {scan.dpi} dpi, {pattern.describe()}")
+        self.opened.emit(self.path, scan, pattern)
 
     def _run_batch(self):
-        problems, unknown, saved, skipped, count = [], [], 0, 0, len(self.batch)
+        saved, skipped, unknown, failed, total = 0, 0, 0, 0, len(self.batch)
         for i, (path, folder) in enumerate(self.batch):
             try:
+                self.item.emit(i, "Reading…")
+                self.progress.emit(i / total, f"{i + 1} of {total}: reading…")
                 scan = files.load(path)
                 pattern = patterns.detect(scan.pixels, scan.dpi)
-                changed = False
-                for method, result, _ in self._clean(scan, pattern, f"{i + 1} of {count}: {path.name}, ",
-                                                     i / count, 1 / count):
+                self.log.write(f"{path}: {scan.pixels.shape}, {scan.dpi} dpi, {pattern.describe()}")
+                changed, took = False, 0.0
+                for method, result, seconds in self._clean(scan, pattern, f"{i + 1} of {total}: ", i / total,
+                                                           1 / total, i):
                     if result is not scan.pixels:
-                        files.save(files.default_output(path, folder, method), replace(scan, pixels=result), path)
-                        changed = True
-                saved, skipped = saved + changed, skipped + (not changed)
+                        target = files.default_output(path, folder, method)
+                        files.save(target, replace(scan, pixels=result), path)
+                        self.log.write(f"  {'kept in' if self.unsaved else 'saved'} {target}")
+                        self.made.setdefault(i, []).append(target)
+                        changed, took = True, took + seconds
+                state = f"✓ Cleaned, {took:.1f} s" if changed else "– No pattern to remove"
                 if pattern.kind == patterns.UNKNOWN:
-                    report.save(report.default_output(path, folder), path, scan, pattern)
-                    unknown.append(path.name)
+                    target = report.default_output(path, folder)
+                    report.save(target, path, scan, pattern)
+                    self.log.write(f"  {'kept in' if self.unsaved else 'saved'} {target}")
+                    self.made.setdefault(i, []).append(target)
+                    unknown += 1
+                    state = "? Unknown pattern, report made"
+                saved, skipped = saved + changed, skipped + (not changed and pattern.kind != patterns.UNKNOWN)
+                self.item.emit(i, state)
             except engine.Cancelled:
                 raise
             except Exception as error:
-                problems.append(f"{path.name}: {error}")
-        self.finished_batch.emit(saved, skipped, problems, unknown)
+                failed += 1
+                self.log.write(traceback.format_exc())
+                self.item.emit(i, f"✕ Failed: {places.reason(error)}")
+        self.finished_batch.emit(saved, skipped, unknown, failed)
 
 
 def count(scans: int) -> str:
@@ -370,6 +494,48 @@ def label(text="", name="") -> QLabel:
     return made
 
 
+def folder_icon() -> QIcon:
+    pixmap = QPixmap(48, 48)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor(TEXT), 4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in ((5, 10), (18, 10), (23, 16), (43, 16), (43, 39),
+                                                              (5, 39))]))
+    painter.end()
+    return QIcon(pixmap)
+
+
+def folder_button(name: str, clicked) -> QPushButton:
+    button = QPushButton(folder_icon(), "")
+    button.setObjectName("icon")
+    button.setToolTip(name)
+    button.setAccessibleName(name)
+    button.clicked.connect(clicked)
+    return button
+
+
+class PathText(QWidget):
+    """The only way a file or folder is named in the window: the button before it opens its place."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path: Path | None = None
+        self.text = label()
+        self.button = folder_button("Show in folder", lambda: places.reveal(self.path))
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(self.button, 0, Qt.AlignTop)
+        row.addWidget(self.text, 1)
+
+    def show_text(self, text: str, path: Path | None = None):
+        self.path = path
+        self.text.setText(text)
+        self.button.setVisible(path is not None)
+        self.setVisible(bool(text))
+
+
 class Window(QMainWindow):
     def __init__(self, store: QSettings | None = None):
         super().__init__()
@@ -384,9 +550,28 @@ class Window(QMainWindow):
         self.results: dict[str, np.ndarray] = {}
         self.batch: list[Path] = []              # several scans, or those of whole folders; empty for a single scan
         self.picked: Path | None = None          # the folder picked for the results
-        self.at_once = False                     # the scan that is being opened is to be cleaned and saved
+        self.at_once = False                     # the scan that is being opened is to be cleaned
+        self.unsaved: dict[int, list[Path]] = {}     # finished files of the batch that are not saved yet
+        self.session: Path | None = None         # the folder that keeps them
         self.job: Job | None = None
         self.view = CompareView()
+        self.table = QTreeWidget()               # every scan of a batch with its state
+        self.table.setAccessibleName("Scans and their states")
+        self.table.setRootIsDecorated(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setHeaderLabels(["Scan", "State", "Folder"])
+        self.table.header().setStretchLastSection(True)
+        self.table.header().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.view)
+        self.stack.addWidget(self.table)
+        self.began, self.stage = 0.0, ""
+        self.clock = QTimer(self)                # shows that long work goes on
+        self.clock.setInterval(500)
+        self.clock.timeout.connect(self.show_time)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, lambda: self.job and self.run_or_stop())
 
         icon = QLabel()
         picture = logo(104)
@@ -409,8 +594,8 @@ class Window(QMainWindow):
         self.folder_button.setToolTip("To choose several folders, drop them on the window")
         self.folder_button.clicked.connect(self.choose_folder)
         self.instant = QCheckBox("Process dropped files at once")
-        self.instant.setToolTip("Drop scans or folders on the window: they are cleaned and saved without another click")
-        self.found = label()
+        self.instant.setToolTip("Starts on what you drop without “Remove moiré”")
+        self.found = PathText()
         self.force = QCheckBox("Clean it anyway")
         self.force.setToolTip("This scan only has dots that are faint or in small spots")
         self.force.toggled.connect(self.show_state)
@@ -433,6 +618,7 @@ class Window(QMainWindow):
             caption, slider = QLabel(), QSlider(Qt.Horizontal)
             slider.setRange(0, 200)
             slider.setToolTip(tip)
+            slider.setAccessibleName(text)
             slider.valueChanged.connect(
                 lambda value, caption=caption, text=text: caption.setText(f"{text} ({value}%)"))
             self.sliders[name] = slider
@@ -450,9 +636,12 @@ class Window(QMainWindow):
         self.place.choose("subfolder")
         self.place.buttons["picked"].clicked.connect(lambda: self.picked or self.choose_output())
         self.place.chosen.connect(self.show_state)
-        self.output_label = label()
+        self.save_now = QCheckBox("Save right away")
+        self.save_now.setToolTip("Saves every result as soon as it is ready")
+        self.output_label = PathText()
         self.output_button = QPushButton("Change folder")
         self.output_button.clicked.connect(self.choose_output)
+        self.save_now.setChecked(bool(store and store.value("save_right_away", False, bool)))
         if store:
             self.instant.setChecked(store.value("at_once", False, bool))
             self.picked = Path(store.value("picked")) if store.value("picked") else None
@@ -466,7 +655,12 @@ class Window(QMainWindow):
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
-        self.status = label()
+        self.status = PathText()
+        self.status.show_text("")
+        self.logs_button = folder_button("Open the logs folder", lambda: places.reveal(places.logs()))
+        self.log_button = QPushButton("Open log")
+        self.log_button.setToolTip("The log of this run, or of the last one")
+        self.log_button.clicked.connect(self.open_log)
 
         self.save_title = label("Step 4", "step")
         self.save_buttons = {}
@@ -474,6 +668,8 @@ class Window(QMainWindow):
             button = QPushButton(f"Save {NAMES[method]}")
             button.clicked.connect(lambda _=False, method=method: self.save([method]))
             self.save_buttons[method] = button
+        self.save_all_button = QPushButton("Save all")
+        self.save_all_button.clicked.connect(self.save_all)
 
         def left(*widgets):
             row = QHBoxLayout()
@@ -492,9 +688,9 @@ class Window(QMainWindow):
                      left(self.report_button),
                      12, label("Step 2", "step"), left(self.method), 2, sliders, left(reset),
                      12, label("Step 3", "step"), label("Save results in"), left(self.place), self.output_label,
-                     left(self.output_button), left(self.run_button),
+                     left(self.output_button), left(self.run_button, self.save_now),
                      self.bar, self.status,
-                     12, self.save_title, left(*self.save_buttons.values())):
+                     12, self.save_title, left(*self.save_buttons.values(), self.save_all_button)):
             if isinstance(item, int):
                 side.addSpacing(item)
             elif isinstance(item, QWidget):
@@ -502,8 +698,7 @@ class Window(QMainWindow):
             else:
                 side.addLayout(item)
         side.addStretch()
-        side.addWidget(label("Click or drag on the picture to move the line. Drag with the right button to move the "
-                             "picture. The wheel zooms, a double-click switches to 100%.", "small"))
+        side.addLayout(left(self.logs_button, self.log_button))
         panel = QWidget()
         panel.setObjectName("panel")
         panel.setLayout(side)
@@ -517,7 +712,7 @@ class Window(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         row.addWidget(scroll)
-        row.addWidget(self.view, 1)
+        row.addWidget(self.stack, 1)
         self.setCentralWidget(body)
         self.show_state()
 
@@ -530,35 +725,43 @@ class Window(QMainWindow):
         unknown = not whole and self.pattern is not None and self.pattern.kind == patterns.UNKNOWN
         if whole:
             folders = list(dict.fromkeys(path.parent for path in self.batch))
-            self.found.setText(f"{count(len(self.batch))} in "
-                               + (str(folders[0]) if len(folders) == 1 else f"{len(folders)} folders"))
+            one = folders[0] if len(folders) == 1 else None
+            self.found.show_text(f"{count(len(self.batch))} in {one or f'{len(folders)} folders'}", one)
+        elif self.scan:
+            self.found.show_text(f"{self.path.name}\n{self.pattern.describe()}", self.path)
         else:
-            self.found.setText(f"{self.path.name}\n{self.pattern.describe()}" if self.scan
-                               else "Or drop scans and folders on the window. Only scans with a moiré pattern "
-                                    "are processed.")
+            self.found.show_text("")
         self.force.setVisible(faint)
         self.report_button.setVisible(unknown)
-        self.output_label.setText(self.target_text())
-        self.output_button.setVisible(self.place.value() == "picked")
-        for part in (self.open_button, self.folder_button, self.instant, self.place, self.output_button, self.method,
+        picked = self.place.value() == "picked"
+        self.output_label.show_text(str(self.picked) if picked and self.picked else "",
+                                    self.picked if picked else None)
+        self.output_button.setVisible(picked)
+        self.stack.setCurrentWidget(self.table if whole else self.view)
+        for part in (self.open_button, self.folder_button, self.instant, self.place, self.output_button, self.save_now, self.method,
                      *self.sliders.values(), self.force):
             part.setEnabled(not busy)
         self.run_button.setText("Stop" if busy else "Remove moiré")
         self.run_button.setEnabled(busy or whole or self.scan is not None)
         self.bar.setVisible(busy)
-        self.status.setVisible(bool(self.status.text()))
-        self.save_title.setVisible(not whole)
+        self.save_all_button.setVisible(whole)
+        self.save_all_button.setEnabled(bool(self.unsaved) and not busy)
         for method, button in self.save_buttons.items():
             button.setVisible(not whole)
             button.setEnabled(method in self.results and not busy)
+        self.log_button.setEnabled(places.latest_log() is not None)
 
-    def say(self, text: str):
-        self.status.setText(text)
-        self.status.setVisible(bool(text))
+    def say(self, text: str, path: Path | None = None):
+        self.status.show_text(text, path)
 
-    def target_text(self) -> str:
-        return {"subfolder": f"A “{files.SUBFOLDER}” folder beside each scan", "same": "The folder of each scan",
-                "picked": str(self.picked) if self.picked else "No folder picked yet"}[self.place.value()]
+    def show_time(self):
+        seconds = int(time.perf_counter() - self.began)
+        self.say(f"{self.stage} {seconds // 60}:{seconds % 60:02}")
+
+    def open_log(self):
+        path = self.job.log.path if self.job else places.latest_log()
+        if path:
+            places.open_file(path)
 
     def ready_to_save(self) -> bool:
         """Asks for the folder if one is to be picked and none is yet."""
@@ -595,17 +798,64 @@ class Window(QMainWindow):
         self.show_state()
 
     def save(self, methods):
-        """Saves results of the open scan in the chosen place."""
+        """Saves results of the open scan in the chosen place. True if they are saved."""
         if not self.ready_to_save():
-            return
+            return False
         folder, = files.target_folders([self.path], self.place.value(), self.picked)
         try:
             for method in methods:
                 target = files.default_output(self.path, folder, method)
                 files.save(target, replace(self.scan, pixels=self.results[method]), self.path)
-            self.say(f"Saved in {folder}")
+            self.say(f"✓ Saved in {folder}", target)
+            return True
         except (OSError, ValueError) as error:
-            self.show_error(str(error))
+            self.show_error(f"{target.name} was not saved: {places.reason(error)}")
+            return False
+
+    def save_all(self) -> bool:
+        """Saves the results of a batch that was cleaned without saving. True if all are saved."""
+        if not self.ready_to_save():
+            return False
+        folders, where, failed = files.target_folders(self.batch, self.place.value(), self.picked), set(), []
+        for i, made in list(self.unsaved.items()):
+            try:
+                folders[i].mkdir(parents=True, exist_ok=True)
+                for path in made:
+                    shutil.copyfile(path, folders[i] / path.name)
+                where.add(folders[i])
+                del self.unsaved[i]
+            except OSError as error:
+                failed.append(f"{self.batch[i].name}: {places.reason(error)}")
+        if self.place.value() == "picked":
+            where = {self.picked}
+        folder = where.pop() if len(where) == 1 else None
+        if failed:
+            self.show_error("Not saved:\n" + "\n".join(failed))
+        else:
+            self.forget()
+            self.say(f"✓ Saved in {folder}" if folder else "✓ Saved", folder)
+        self.show_state()
+        return not failed
+
+    def forget(self):
+        """Clears the results that were kept until they are saved."""
+        self.unsaved = {}
+        if self.session:
+            shutil.rmtree(self.session, ignore_errors=True)
+            self.session = None
+
+    def may_forget(self) -> bool:
+        """Asks before the unsaved results of a whole batch are lost."""
+        if self.unsaved:
+            answer = self.ask_unsaved(f"The results of {count(len(self.unsaved))} are not saved.")
+            if answer == QMessageBox.Cancel or answer == QMessageBox.Save and not self.save_all():
+                return False
+        self.forget()
+        return True
+
+    def ask_unsaved(self, message: str):
+        return QMessageBox.question(self, "Scan Moiré Removal", message,
+                                    QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
 
     def choose_report(self):
         name, _ = QFileDialog.getSaveFileName(
@@ -613,9 +863,9 @@ class Window(QMainWindow):
         if name:
             try:
                 report.save(name, self.path, self.scan, self.pattern)
-                self.say(f"Saved {Path(name).name}")
+                self.say(f"✓ Saved {Path(name).name}", Path(name))
             except (OSError, ValueError) as error:
-                self.show_error(str(error))
+                self.show_error(f"{Path(name).name} was not saved: {places.reason(error)}")
 
     def dragEnterEvent(self, event):
         if self.job is None and event.mimeData().hasUrls():
@@ -636,14 +886,22 @@ class Window(QMainWindow):
             self.show_error("That file type is not supported." if other else "There are no scans in that folder."
                             if len(items) == 1 else "There are no scans in those folders.")
             return
-        at_once = dropped and self.instant.isChecked() and self.ready_to_save()
+        if not self.may_forget():
+            return
+        at_once = dropped and self.instant.isChecked()
         if len(scans) == 1 and not Path(items[0]).is_dir():
             self.batch, self.at_once = [], at_once
+            self.scan = self.pattern = None
+            self.results = {}
+            self.view.clear()
             self.start(Job(self, path=scans[0]))
             return
         self.batch = scans
-        self.say(f"{count(len(scans))} ready. Press “Remove moiré” to clean and save."
-                 + (f" {other} other files are left out." if other else ""))
+        self.table.clear()
+        self.table.addTopLevelItems([QTreeWidgetItem([path.name, "Waiting", path.absolute().parent.name])
+                                     for path in scans])
+        self.table.setColumnHidden(2, len({path.absolute().parent for path in scans}) == 1)
+        self.say(f"{other} other files are left out" if other else "")
         self.show_state()
         if at_once:
             self.run_or_stop()
@@ -652,16 +910,33 @@ class Window(QMainWindow):
 
     def run_or_stop(self):
         if self.job is not None:
+            self.unsaved = self.job.made if self.job.unsaved else {}
             self.stop()
             self.at_once = False
+            for i in range(self.table.topLevelItemCount() if self.batch else 0):
+                state = self.table.topLevelItem(i).text(1)
+                if state == "Waiting" or state.endswith("…"):
+                    self.set_state(i, "– Stopped")
             self.say("Stopped")
             self.show_state()
         elif self.batch:
-            if self.ready_to_save():
+            save = self.save_now.isChecked()
+            if save and not self.ready_to_save():
+                return
+            self.forget()
+            if save:
                 folders = files.target_folders(self.batch, self.place.value(), self.picked)
-                self.start(Job(self, self.settings(), METHODS[self.method.value()], batch=list(zip(self.batch, folders))))
+            else:
+                self.session = places.new_session()
+                folders = [self.session / str(i) for i in range(len(self.batch))]
+            for i in range(len(self.batch)):
+                self.set_state(i, "Waiting")
+            self.start(Job(self, self.settings(), METHODS[self.method.value()], batch=list(zip(self.batch, folders)),
+                           unsaved=not save))
         else:
-            self.times = []
+            if self.save_now.isChecked() and not self.ready_to_save():
+                return
+            self.times, self.new = [], []        # of this run
             self.start(Job(self, self.settings(), METHODS[self.method.value()], self.force.isChecked(),
                            self.scan, self.pattern, self.path))
 
@@ -669,9 +944,20 @@ class Window(QMainWindow):
         if self.job is not None:
             self.job.blockSignals(True)
             self.job.requestInterruption()
-            self.job.wait()
-            self.job.deleteLater()
-            self.job = None
+            self.job.end("Stopped")
+            self.end_work()
+
+    def end_work(self):
+        self.job = None
+        self.clock.stop()
+        self.view.tell("")
+
+    def set_state(self, i: int, state: str):
+        item = self.table.topLevelItem(i)
+        item.setText(1, state)
+        item.setToolTip(1, state)               # long reasons are cut off in the column
+        if state.endswith("…"):
+            self.table.scrollToItem(item)
 
     def start(self, job: Job):
         self.stop()
@@ -680,22 +966,29 @@ class Window(QMainWindow):
         job.opened.connect(self.on_opened)
         job.cleaned.connect(self.on_cleaned)
         job.finished_scan.connect(self.on_finished)
+        job.item.connect(self.set_state)
         job.finished_batch.connect(self.on_batch)
         job.failed.connect(self.on_failed)
         self.bar.setValue(0)
+        self.began = time.perf_counter()
+        self.on_progress(0.0, "Starting…")
+        self.clock.start()
         self.show_state()
         job.start()
 
-    def finish(self, text: str):
-        self.job.wait()
-        self.job.deleteLater()
-        self.job = None
-        self.say(text)
+    def finish(self, text: str, path: Path | None = None):
+        self.job.end()
+        if self.job.log.problem:
+            text = f"{text}\nNo log was written: {self.job.log.problem}".strip()
+        self.end_work()
+        self.say(text, path)
         self.show_state()
 
     def on_progress(self, done: float, text: str):
         self.bar.setValue(round(done * 1000))
-        self.say(text)
+        self.stage = text
+        self.view.tell(text)
+        self.show_time()
 
     def on_opened(self, path, scan, pattern):
         self.path, self.scan, self.pattern, self.results = path, scan, pattern, {}
@@ -704,9 +997,8 @@ class Window(QMainWindow):
         self.setWindowTitle(f"{path.name} – Scan Moiré Removal")
         self.finish("")
         if pattern.kind == patterns.UNKNOWN:
-            self.show_notice("This scan has a repeating pattern that the program does not know yet, so it will be "
-                             "left as it is.\n\nPress “Save pattern report…” and send that file to Claude "
-                             "to have the pattern added.")
+            self.show_notice("This scan has a pattern that is not known yet, so it is left as it is. To have it "
+                             "added, save the pattern report and send it to Claude.")
         elif self.at_once:
             self.run_or_stop()
 
@@ -714,31 +1006,35 @@ class Window(QMainWindow):
         if result is self.scan.pixels:
             return
         self.results[method] = result
+        self.new.append(method)
         self.view.set_result(method, to_qimage(replace(self.scan, pixels=result)))
         self.save_buttons[method].setEnabled(True)
-        self.times.append(f"{NAMES[method]}: {seconds:.1f} s"
+        self.times.append(f"✓ {NAMES[method]}: {seconds:.1f} s"
                           + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else ""))
 
     def on_finished(self):
-        text = "\n".join(self.times) or "Not processed: there is no pattern to remove"
+        text = "\n".join(self.times) or "– No pattern to remove"
         if "reverse" in self.job.methods and not reverse.handles(self.pattern, self.job.force) and self.times:
-            text += "\nThere are no dots to reverse, so only the filter was used"
+            text += "\nNo dots to reverse, so the filter was used"
         self.finish(text)
-        if self.at_once and self.results:
-            self.save(list(self.results))
-            self.say(f"{text}\n{self.status.text()}")
+        if self.save_now.isChecked() and self.new and self.save(self.new):
+            self.say(f"{text}\n{self.status.text.text()}", self.status.path)
         self.at_once = False
 
-    def on_batch(self, saved: int, skipped: int, problems: list, unknown: list):
-        where = self.target_text()
-        self.finish(f"{count(saved)} cleaned" + (f" and saved. {where}" if saved else "")
-                    + (f". {skipped} without a pattern to remove were skipped" if skipped else ""))
+    def on_batch(self, saved: int, skipped: int, unknown: int, failed: int):
+        folders = set(folder for _, folder in self.job.batch)
+        if self.place.value() == "picked":
+            folders = {self.picked}
+        self.unsaved = self.job.made if self.job.unsaved else {}
+        where = folders.pop() if saved + unknown and len(folders) == 1 and not self.job.unsaved else None
+        parts = [f"{number} {text}" for number, text in (
+            (saved, "cleaned"), (skipped, "without a pattern to remove"), (unknown, "with an unknown pattern"),
+            (failed, "failed")) if number]
+        self.finish(f"{len(self.batch)} of {len(self.batch)} done: {', '.join(parts)}"
+                    + (f"\nSaved in {where}" if where else "\nNot saved yet" if self.unsaved else ""), where)
         if unknown:
-            self.show_notice("These scans have a pattern that the program does not know yet, so they were "
-                             "skipped:\n" + "\n".join(unknown) + "\n\nTheir pattern reports (_moire-report.zip) "
-                             "are with the results. Send them to Claude to have the pattern added.")
-        if problems:
-            self.show_error("Some scans could not be cleaned:\n" + "\n".join(problems))
+            self.show_notice(f"{count(unknown)} with a pattern that is not known yet. To have it added, send the "
+                             "_moire-report.zip files saved with the results to Claude.")
 
     def on_failed(self, message: str):
         self.at_once = False
@@ -752,9 +1048,14 @@ class Window(QMainWindow):
         QMessageBox.information(self, "Unknown pattern found", message)
 
     def closeEvent(self, event):
-        self.stop()
+        if self.job is not None:
+            self.run_or_stop()
+        if not self.may_forget():
+            event.ignore()
+            return
         if self.store:
             self.store.setValue("at_once", self.instant.isChecked())
+            self.store.setValue("save_right_away", self.save_now.isChecked())
             self.store.setValue("place", self.place.value())
             self.store.setValue("picked", str(self.picked or ""))
         event.accept()
@@ -763,7 +1064,14 @@ class Window(QMainWindow):
 def run(dropped=()) -> int:
     app = QApplication(sys.argv)
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
-    window = Window(QSettings(QSettings.IniFormat, QSettings.UserScope, "Scan Moire Removal", "window"))
+    window = Window(QSettings(str(places.data() / "settings.ini"), QSettings.IniFormat))
+
+    def unexpected(kind, error, trace):     # nothing may go wrong unseen: there is no console
+        log = places.Log("error")
+        log.write("".join(traceback.format_exception(kind, error, trace)))
+        log.close()
+        window.show_error(f"Something went wrong: {places.reason(error)}")
+    sys.excepthook = unexpected
     window.show()
     if dropped:
         QTimer.singleShot(0, lambda: window.take(dropped, dropped=True))

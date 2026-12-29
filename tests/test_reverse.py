@@ -242,6 +242,7 @@ def test_command_line_and_window(tmp_path, scan, monkeypatch):
     dropped.setUrls([QUrl.fromLocalFile(str(tmp_path))])
     window.dropEvent(QDropEvent(QPointF(9, 9), Qt.CopyAction, dropped, Qt.LeftButton, Qt.NoModifier))
     app.processEvents()
+    window.save_now.setChecked(True)
     window.run_button.click()
     finish()
     assert (tmp_path / "clean" / "scan_clean_filter.png").exists()

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import zipfile
 
@@ -11,30 +12,7 @@ from PIL import Image
 from scipy.ndimage import gaussian_filter
 
 from descreen import cli, engine, files, patterns
-
-
-def picture(h=600, w=700):
-    y, x = np.mgrid[:h, :w] / 600
-    tone = np.stack([0.35 + 0.4 * x, 0.6 - 0.3 * y, 0.5 + 0.2 * np.sin(5 * x + 3 * y)], -1)
-    tone[250:330, 200:210] = tone[250:330, 260:270] = 0.05
-    tone[285:295, 200:270] = 0.05
-    return tone.astype(np.float32)
-
-
-def printed(tone, period=2.9, angles=(15, 75, 45), blur=0.6):
-    """Halftone at 4× and average down, like a scanner does."""
-    h, w = tone.shape[:2]
-    y, x = np.mgrid[:4 * h, :4 * w] / 4
-    big = tone.repeat(4, 0).repeat(4, 1)
-    out = []
-    for c, angle in enumerate(angles):
-        a = np.radians(angle)
-        u, v = x * np.cos(a) + y * np.sin(a), y * np.cos(a) - x * np.sin(a)
-        screen = 0.5 + 0.25 * (np.cos(2 * np.pi * u / period) + np.cos(2 * np.pi * v / period))
-        dots = (big[..., c] > screen).astype(np.float32)
-        scan = dots.reshape(h, 4, w, 4).mean((1, 3))
-        out.append(gaussian_filter(scan, blur))
-    return (np.stack(out, -1) * 255 + 0.5).astype(np.uint8)
+from made_up import picture, printed
 
 
 @pytest.fixture(scope="module")
@@ -322,14 +300,16 @@ def test_command_line_keeps_dpi_profile_and_original(tmp_path, scan, name):
         files.save(source, out, source=source)
 
 
-def test_one_file_program_runs_on_its_own(tmp_path, scan):
+def test_one_file_program_runs_on_its_own(tmp_path, scan, monkeypatch):
     import subprocess
     import sys
     from pathlib import Path
     root = Path(__file__).parent.parent
     program = tmp_path / "Program.pyw"
     subprocess.run([sys.executable, root / "build.py", program], check=True)
-    home = tmp_path / ".venv"
+    monkeypatch.setenv("SCAN_MOIRE_REMOVAL_DATA", str(tmp_path / "data"))
+    home = tmp_path / "data" / "dependencies"
+    home.parent.mkdir()
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", home], check=True)
     (home / "installed.txt").write_text((root / "requirements.txt").read_text())
     (home / "torch.txt").write_text("cpu")
@@ -339,6 +319,34 @@ def test_one_file_program_runs_on_its_own(tmp_path, scan):
     done = subprocess.run([sys.executable, program, folder], cwd=tmp_path, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert (folder / "scan_clean_filter.png").exists() and "scan_clean_filter.png" in done.stdout
+    assert len(list((tmp_path / "data" / "logs").glob("run-*.log"))) == 1
+    assert not (tmp_path / ".venv").exists()
+
+
+def test_the_published_file_is_the_current_version():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    import build
+    published = list(build.HERE.glob("*.pyw"))
+    assert [path.name for path in published] == [build.file_name()]
+    assert published[0].read_text(encoding="utf-8") == build.build()
+
+
+def test_each_run_has_its_own_log(tmp_path, monkeypatch):
+    from descreen import places
+    monkeypatch.setenv("SCAN_MOIRE_REMOVAL_DATA", str(tmp_path / "data"))
+    logs = [places.Log("run") for _ in range(20)]
+    for n, log in enumerate(logs):
+        log.write(f"number {n}")
+        log.close()
+    assert len({log.path for log in logs}) == 20
+    assert "number 3" in logs[3].path.read_text(encoding="utf-8") and "number 4" not in logs[3].path.read_text(encoding="utf-8")
+    monkeypatch.setenv("SCAN_MOIRE_REMOVAL_DATA", str(logs[0].path))      # a file where the folder should be
+    broken = places.Log("run")
+    broken.write("still works")
+    assert broken.problem and broken.path is None
+    assert "F:" not in places.reason(PermissionError(13, "Permission denied", "F:\\scans\\a.jpg"))
 
 
 def test_window_opens_cleans_and_batches(tmp_path, scan, monkeypatch):
@@ -382,6 +390,7 @@ def test_window_opens_cleans_and_batches(tmp_path, scan, monkeypatch):
     window.folder_button.click()
     window.run_button.click()
     wait(idle)
+    window.save_all_button.click()
     assert (tmp_path / "clean" / "scan_clean_filter.png").exists()
     assert not (tmp_path / "clean" / "plain_clean_filter.png").exists()
     Image.fromarray(waves(*MESH)).save(tmp_path / "mesh.png")
@@ -467,11 +476,38 @@ def test_dropped_scans_and_folders_and_where_results_go(tmp_path, scan, monkeypa
         raise AssertionError("timed out")
 
     results = lambda: sorted(str(p.relative_to(tmp_path)).replace("\\", "/") for p in tmp_path.rglob("*_clean_filter.png"))
+    assert not window.save_now.isChecked()
     drop(one, two)                              # without the check mark nothing runs yet
     assert len(window.batch) == 4 and not results()
     window.instant.setChecked(True)
-    drop(one / "one.png")                       # one scan is shown and saved
+    drop(one / "one.png")                       # one scan is cleaned, saving is a choice of its own
+    assert not results() and "filter" in window.results
+    asked = []
+    monkeypatch.setattr(gui.Window, "ask_unsaved", lambda self, m: asked.append(m) or gui.QMessageBox.Discard)
+    drop(one, two)                              # so are several, and they can still be saved
+    assert not results() and len(window.unsaved) == 4 and window.save_all_button.isEnabled()
+    session = window.session
+    window.save_all_button.click()
+    assert len(results()) == 4 and not window.unsaved and not session.exists() and not asked
+    for path in tmp_path.rglob("*_clean_filter.png"):
+        path.unlink()
+    drop(one, two)
+    drop(one / "one.png")                       # they are not lost without a question
+    assert len(asked) == 1 and not results()
+    window.save_now.setChecked(True)
+    drop(one / "one.png")
     assert results() == ["one/clean/one_clean_filter.png"] and "filter" in window.results
+    window.instant.setChecked(False)
+    for save, there in ((False, False), (True, True)):       # the button saves only if told to
+        window.save_now.setChecked(save)
+        drop(two / "two.png")
+        window.run_button.click()
+        while window.job:
+            app.processEvents()
+        assert (two / "clean" / "two_clean_filter.png").exists() == there
+        assert window.save_buttons["filter"].isEnabled()
+    (two / "clean" / "two_clean_filter.png").unlink()
+    window.instant.setChecked(True)
     window.place.buttons["same"].click()
     drop(one / "a.png", two / "two.png", one / "notes.txt", one / "a.png")
     assert results() == ["one/a_clean_filter.png", "one/clean/one_clean_filter.png", "two/two_clean_filter.png"]
@@ -485,16 +521,23 @@ def test_dropped_scans_and_folders_and_where_results_go(tmp_path, scan, monkeypa
     drop(one / "notes.txt")
     assert len(errors) == 1
     window.picked = tmp_path / ("a_long_name_" * 8 + "x" * 90)       # long paths do not widen the panel
-    window.say(f"Saved in {window.picked}")
+    window.say(f"Saved in {window.picked}", window.picked)
     window.show_state()
     app.processEvents()
     panel = window.findChild(gui.QScrollArea)
     assert panel.widget().minimumSizeHint().width() <= panel.width()
+    shown = []                                  # a path is only ever shown behind the button that opens it
+    monkeypatch.setattr(gui.places, "reveal", shown.append)
+    for text in window.findChildren(gui.QLabel):
+        if text.isVisible() and re.search(r"[\\/]", text.text()):
+            assert isinstance(text.parent(), gui.PathText) and text.parent().button.isVisible(), text.text()
+            text.parent().button.click()
+    assert window.picked in shown
     window.picked = picked
     window.close()
     again = gui.Window(store)                   # the choices are remembered, Filter stays the default
     assert again.instant.isChecked() and again.place.value() == "picked" and again.picked == picked
-    assert again.method.value() == "filter"
+    assert again.method.value() == "filter" and again.save_now.isChecked()
     again.close()
 
 
