@@ -1,0 +1,3145 @@
+"""Scan Moiré Removal, the whole program in one file. Double-click it to start.
+
+It keeps its Python packages in a .venv folder beside it and installs them on the first start.
+The parts of the program follow below as text; they are put together by build.py.
+"""
+import importlib.util
+import os
+import subprocess
+import sys
+from importlib.abc import InspectLoader, MetaPathFinder
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+HOME = HERE.parent / ".venv"
+WINDOWS = os.name == "nt"
+REQUIREMENTS = ['numpy>=2.0', 'scipy>=1.14', 'pillow>=11.0', 'PySide6>=6.8']
+PARTS = {}
+
+# ------------------------------------------------------------ descreen
+PARTS['descreen'] = r'''"""Scan moiré removal: detects which pattern a scan has and applies the descreen made for it."""
+__version__ = "0.14.1"
+'''
+
+
+# ------------------------------------------------------------ descreen.app
+PARTS['descreen.app'] = r'''"""Desktop window (PySide6)."""
+from __future__ import annotations
+
+import re
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+                               QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
+                               QVBoxLayout, QWidget)
+
+from . import __version__, card, engine, files, patterns, report, reverse
+
+FILTER = "Scans (" + " ".join("*" + e for e in files.EXTENSIONS) + ")"
+NAMES = {"original": "Original", "filter": "Filter", "reverse": "Reverse print"}
+METHODS = {"filter": ("filter",), "reverse": ("reverse",), "both": ("filter", "reverse")}
+DARK, PANEL, RAISED, TEXT, ACCENT = "#0f172a", "#1e293b", "#334155", "#cbd5e1", "#4f46e5"
+STYLE = f"""
+QMainWindow, QScrollArea, #panel {{ background: {PANEL}; border: none; }}
+QWidget {{ color: {TEXT}; font-size: 13px; }}
+QLabel {{ background: transparent; }}
+QToolTip {{ background: {DARK}; color: {TEXT}; border: 1px solid {RAISED}; }}
+#title {{ font-size: 21px; font-weight: 700; }}
+#small {{ font-size: 12px; color: #94a3b8; }}
+#step {{ font-size: 14px; font-weight: 700; }}
+QPushButton {{ background: {RAISED}; border: none; border-radius: 17px; padding: 0 16px; min-height: 34px;
+    font-weight: 500; }}
+QPushButton:hover {{ background: #475569; }}
+QPushButton:focus {{ border: 1px solid #818cf8; }}
+QPushButton:disabled {{ color: #64748b; background: #273449; }}
+#run {{ background: {ACCENT}; color: white; font-weight: 600; }}
+#run:hover {{ background: #6366f1; }}
+#run:disabled {{ background: #312e81; color: #8b8fc7; }}
+#choice {{ background: {DARK}; border-radius: 19px; }}
+#choice QPushButton {{ background: transparent; border-radius: 15px; min-height: 30px; padding: 0 13px; }}
+#choice QPushButton:hover:enabled {{ background: {PANEL}; }}
+#choice QPushButton:checked {{ background: {RAISED}; color: white; }}
+#choice QPushButton:disabled {{ color: #526079; }}
+QSlider {{ min-height: 22px; }}
+QSlider::groove:horizontal {{ height: 8px; border-radius: 4px; background: {RAISED}; }}
+QSlider::sub-page:horizontal {{ border-radius: 4px; background: #64748b; }}
+QSlider::handle:horizontal {{ width: 18px; margin: -5px 0; border-radius: 9px; background: {TEXT}; }}
+QProgressBar {{ height: 8px; border: none; border-radius: 4px; background: {DARK}; }}
+QProgressBar::chunk {{ border-radius: 4px; background: #6366f1; }}
+QScrollBar:vertical {{ width: 8px; background: transparent; }}
+QScrollBar::handle:vertical {{ background: {RAISED}; border-radius: 4px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QMessageBox {{ background: {PANEL}; }}
+"""
+
+
+def to_qimage(scan: files.Scan) -> QImage:
+    pixels = scan.pixels
+    if pixels.dtype == np.uint16:
+        pixels = (pixels // 257).astype(np.uint8)
+    if scan.mode == "CMYK":
+        from PIL import Image
+        pixels = np.asarray(Image.fromarray(pixels, "CMYK").convert("RGB"))
+    pixels = np.ascontiguousarray(pixels)
+    h, w, c = pixels.shape
+    kind = QImage.Format_Grayscale8 if c == 1 else QImage.Format_RGB888
+    return QImage(pixels.data, w, h, w * c, kind).copy()
+
+
+def logo(size: int) -> QPixmap:
+    """Print dots on the left turn into an even colour on the right."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    outline = QPainterPath()
+    outline.addRoundedRect(QRectF(0, 0, size, size), size * .2, size * .2)
+    painter.setClipPath(outline)
+    painter.fillRect(0, 0, size, size, QColor("#e0e7ff"))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#6366f1"))
+    step = size / 7
+    for row in range(8):
+        for column in range(5):
+            painter.drawEllipse(QPointF((column + row % 2 / 2) * step, row * step), step * .36, step * .36)
+    painter.fillRect(QRectF(size / 2, 0, size / 2, size), QColor("#818cf8"))
+    painter.fillRect(QRectF(size / 2 - size * .02, 0, size * .04, size), Qt.white)
+    painter.end()
+    return pixmap
+
+
+class Choice(QFrame):
+    """A row of buttons of which one is chosen."""
+    chosen = Signal(str)
+
+    def __init__(self, options: dict[str, str], parent=None):
+        super().__init__(parent)
+        self.setObjectName("choice")
+        self.setAttribute(Qt.WA_StyledBackground)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(2)
+        self.group, self.buttons = QButtonGroup(self), {}
+        for key, text in options.items():
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _=False, key=key: self.chosen.emit(key))
+            self.group.addButton(button)
+            self.buttons[key] = button
+            row.addWidget(button)
+        next(iter(self.buttons.values())).setChecked(True)
+
+    def value(self) -> str:
+        return next(key for key, button in self.buttons.items() if button.isChecked())
+
+    def choose(self, key: str):
+        self.buttons[key].setChecked(True)
+
+
+class CompareView(QWidget):
+    """Two pictures of the same scan, one on each side of a line. The line goes where you click."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(560, 360)
+        self.images: dict[str, QImage] = {}
+        self.split = 0.5
+        self.zoom = 0.0  # 0 fits the window
+        self.centre = QPointF(0.5, 0.5)
+        self._drag = None
+        self._scaled: dict = {}
+        self.sides = Choice(NAMES, self), Choice(NAMES, self)
+        for side in self.sides:
+            side.chosen.connect(self.update)
+            side.setToolTip("What to show on this side of the line")
+            side.hide()
+
+    def show_scan(self, image: QImage):
+        self.images = {"original": image}
+        self._scaled.clear()
+        self.zoom, self.centre, self.split = 0.0, QPointF(0.5, 0.5), 0.5
+        self._sides_changed("original", "original")
+
+    def set_result(self, method: str, image: QImage):
+        """Add or replace a result. A new one is put beside the most useful other picture."""
+        self._scaled.pop(method, None)
+        known = method in self.images
+        self.images[method] = image
+        if known:
+            self.update()
+        elif "filter" in self.images and "reverse" in self.images:
+            self._sides_changed("filter", "reverse")
+        else:
+            self._sides_changed("original", method)
+
+    def _sides_changed(self, left: str, right: str):
+        for side, key in zip(self.sides, (left, right)):
+            for name, button in side.buttons.items():
+                button.setEnabled(name in self.images)
+            side.choose(key)
+            side.setVisible(len(self.images) > 1)
+            side.adjustSize()
+        self.resizeEvent(None)
+        self.update()
+
+    def resizeEvent(self, _event):
+        left, right = self.sides
+        left.move(14, 14)
+        right.move(self.width() - right.width() - 14, 14 if self.width() > left.width() + right.width() + 42
+                   else 22 + left.height())
+
+    def _scale(self) -> float:
+        """Image pixels to widget units."""
+        image = self.images["original"]
+        return self.zoom or min(self.width() / image.width(), self.height() / image.height(), 1.0)
+
+    def _origin(self, scale: float) -> QPointF:
+        def place(view, size, centre):
+            if size <= view:
+                return (view - size) / 2
+            return min(0.0, max(view - size, view / 2 - centre * size))
+        image = self.images["original"]
+        return QPointF(place(self.width(), image.width() * scale, self.centre.x()),
+                       place(self.height(), image.height() * scale, self.centre.y()))
+
+    def _reduced(self, name: str, scale: float) -> QImage:
+        # Skipping pixels when zoomed out would put false moiré on screen, so
+        # reduced views are properly averaged.
+        width = max(1, round(self.images[name].width() * scale * self.devicePixelRatioF()))
+        cached = self._scaled.get(name)
+        if cached is None or cached.width() != width:
+            cached = self.images[name].scaledToWidth(width, Qt.SmoothTransformation)
+            self._scaled[name] = cached
+        return cached
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(DARK))
+        if not self.images:
+            painter.setPen(QColor("#94a3b8"))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Drop scans or folders here")
+            return
+        scale = self._scale()
+        origin = self._origin(scale)
+        image = self.images["original"]
+        target = QRectF(origin.x(), origin.y(), image.width() * scale, image.height() * scale)
+        line, height = self.split * self.width(), self.height()
+        left, right = (side.value() for side in self.sides)
+        for name, clip in ((left, QRectF(0, 0, line, height)), (right, QRectF(line, 0, self.width() - line, height))):
+            painter.setClipRect(clip)
+            small = scale * self.devicePixelRatioF() < 1
+            painter.drawImage(target, self._reduced(name, scale) if small else self.images[name])
+        painter.setClipping(False)
+        if len(self.images) > 1:
+            painter.setPen(QPen(Qt.white, 2))
+            painter.drawLine(QPointF(line, 0), QPointF(line, height))
+            painter.setBrush(QColor(15, 23, 42, 120))
+            painter.drawEllipse(QPointF(line, height / 2), 20, 20)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(Qt.white)
+            for way in (-1, 1):
+                painter.drawPolygon(QPolygonF([QPointF(line + way * x, height / 2 + y)
+                                               for x, y in ((4, -6), (12, 0), (4, 6))]))
+
+    def wheelEvent(self, event):
+        if not self.images:
+            return
+        old = self._scale()
+        new = min(16.0, max(0.05, old * 1.25 ** (event.angleDelta().y() / 120)))
+        at, origin, image = event.position(), self._origin(old), self.images["original"]
+        px, py = (at.x() - origin.x()) / old, (at.y() - origin.y()) / old
+        self.zoom = new
+        self.centre = QPointF((px + (self.width() / 2 - at.x()) / new) / image.width(),
+                              (py + (self.height() / 2 - at.y()) / new) / image.height())
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.zoom = 0.0 if self.zoom else 1.0
+            self.update()
+
+    def _move_line(self, x: float):
+        self.split = min(1.0, max(0.0, x / self.width()))
+        self.update()
+
+    def mousePressEvent(self, event):
+        if not self.images:
+            return
+        if event.button() == Qt.LeftButton and len(self.images) > 1:
+            self._drag = ("line", event.position(), None)
+            self._move_line(event.position().x())
+        else:                       # another button, or nothing to compare yet
+            self._drag = ("move", event.position(), QPointF(self.centre))
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self._drag is None:
+            return
+        kind, start, centre = self._drag
+        at = event.position()
+        if kind == "line":
+            self._move_line(at.x())
+            return
+        scale, image = self._scale(), self.images["original"]
+        self.centre = QPointF(min(1, max(0, centre.x() - (at.x() - start.x()) / (image.width() * scale))),
+                              min(1, max(0, centre.y() - (at.y() - start.y()) / (image.height() * scale))))
+        self.update()
+
+    def mouseReleaseEvent(self, _event):
+        self._drag = None
+        self.unsetCursor()
+
+
+class Job(QThread):
+    """Always works on complete scans: looks at one scan, cleans it, or cleans a list of files."""
+    progress = Signal(float, str)
+    opened = Signal(object, object, object)
+    cleaned = Signal(str, object, float)
+    finished_scan = Signal()
+    finished_batch = Signal(int, int, list, list)
+    failed = Signal(str)
+
+    def __init__(self, parent: QObject, settings: engine.Settings | None = None, methods=(), force: bool = False,
+                 scan=None, pattern=None, path: Path | None = None, batch: list[tuple[Path, Path]] | None = None):
+        super().__init__(parent)
+        self.settings, self.methods, self.force = settings, methods, force
+        self.scan, self.pattern, self.path = scan, pattern, path
+        self.batch = batch              # scans, each with the folder for its results
+
+    def _clean(self, scan, pattern, label, start=0.0, share=1.0):
+        """Gives (method, result, seconds) for each chosen method, and each result once."""
+        chosen = {m: replace(self.settings, method=m) for m in self.methods}
+        used = list(dict.fromkeys(engine.method_used(pattern, s, self.force) for s in chosen.values()))
+        weights = [1 if m == "filter" else 20 for m in used]
+        for n, method in enumerate(used):
+            first, part = sum(weights[:n]) / sum(weights), weights[n] / sum(weights)
+
+            def tell(done):
+                if self.isInterruptionRequested():
+                    raise engine.Cancelled
+                self.progress.emit(start + share * (first + part * done), f"{label}{NAMES[method]}…")
+            began = time.perf_counter()
+            tell(0.0)
+            result = engine.process(scan.pixels, pattern, replace(self.settings, method=method), self.force, tell)
+            yield method, result, time.perf_counter() - began
+
+    def run(self):
+        try:
+            if self.batch is not None:
+                self._run_batch()
+            elif self.scan is None:
+                self._open()
+            else:
+                for method, result, seconds in self._clean(self.scan, self.pattern, ""):
+                    self.cleaned.emit(method, result, seconds)
+                self.finished_scan.emit()
+        except engine.Cancelled:
+            pass
+        except Exception as error:  # shown to the person instead of closing the window
+            self.failed.emit(str(error) or type(error).__name__)
+
+    def _open(self):
+        self.progress.emit(0.0, "Reading the scan…")
+        card.wake()
+        scan = files.load(self.path)
+        self.progress.emit(0.5, "Looking for a moiré pattern…")
+        self.opened.emit(self.path, scan, patterns.detect(scan.pixels, scan.dpi))
+
+    def _run_batch(self):
+        problems, unknown, saved, skipped, count = [], [], 0, 0, len(self.batch)
+        for i, (path, folder) in enumerate(self.batch):
+            try:
+                scan = files.load(path)
+                pattern = patterns.detect(scan.pixels, scan.dpi)
+                changed = False
+                for method, result, _ in self._clean(scan, pattern, f"{i + 1} of {count}: {path.name}, ",
+                                                     i / count, 1 / count):
+                    if result is not scan.pixels:
+                        files.save(files.default_output(path, folder, method), replace(scan, pixels=result), path)
+                        changed = True
+                saved, skipped = saved + changed, skipped + (not changed)
+                if pattern.kind == patterns.UNKNOWN:
+                    report.save(report.default_output(path, folder), path, scan, pattern)
+                    unknown.append(path.name)
+            except engine.Cancelled:
+                raise
+            except Exception as error:
+                problems.append(f"{path.name}: {error}")
+        self.finished_batch.emit(saved, skipped, problems, unknown)
+
+
+def count(scans: int) -> str:
+    return "1 scan" if scans == 1 else f"{scans} scans"
+
+
+class Text(QLabel):
+    """A text that may also wrap inside long paths and file names, so that it never widens the panel."""
+
+    def setText(self, text: str):
+        text = re.sub(r"([\\\\/_.\-])", "\\1\u200b", text.replace("\u200b", ""))
+        super().setText(re.sub(r"([^\s\u200b]{20})", "\\1\u200b", text))
+
+
+def label(text="", name="") -> QLabel:
+    made = Text()
+    made.setText(text)
+    made.setObjectName(name)
+    made.setWordWrap(True)
+    return made
+
+
+class Window(QMainWindow):
+    def __init__(self, store: QSettings | None = None):
+        super().__init__()
+        self.store = store                       # remembers where to save and the check mark
+        self.setWindowTitle("Scan Moiré Removal")
+        self.setWindowIcon(QIcon(logo(64)))
+        self.setStyleSheet(STYLE)
+        self.resize(1280, 860)
+        self.setAcceptDrops(True)
+        self.path: Path | None = None
+        self.scan = self.pattern = None
+        self.results: dict[str, np.ndarray] = {}
+        self.batch: list[Path] = []              # several scans, or those of whole folders; empty for a single scan
+        self.picked: Path | None = None          # the folder picked for the results
+        self.at_once = False                     # the scan that is being opened is to be cleaned and saved
+        self.job: Job | None = None
+        self.view = CompareView()
+
+        icon = QLabel()
+        picture = logo(104)
+        picture.setDevicePixelRatio(2)
+        icon.setPixmap(picture)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(label("Scan Moiré Removal", "title"))
+        names.addWidget(label(f"Version {__version__}", "small"))
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        top.addWidget(icon)
+        top.addLayout(names, 1)
+
+        self.open_button = QPushButton("Select scans")
+        self.open_button.setToolTip("One scan to compare before and after, or several to clean in one go")
+        self.open_button.setShortcut(QKeySequence.Open)
+        self.open_button.clicked.connect(self.choose_scans)
+        self.folder_button = QPushButton("Select folder")
+        self.folder_button.setToolTip("To choose several folders, drop them on the window")
+        self.folder_button.clicked.connect(self.choose_folder)
+        self.instant = QCheckBox("Process dropped files at once")
+        self.instant.setToolTip("Drop scans or folders on the window: they are cleaned and saved without another click")
+        self.found = label()
+        self.force = QCheckBox("Clean it anyway")
+        self.force.setToolTip("This scan only has dots that are faint or in small spots")
+        self.force.toggled.connect(self.show_state)
+        self.report_button = QPushButton("Save pattern report…")
+        self.report_button.setToolTip("A small file to pass on, so that a new pattern can be added")
+        self.report_button.clicked.connect(self.choose_report)
+
+        self.method = Choice({"filter": "Filter", "reverse": "Reverse print", "both": "Both"})
+        self.method.choose("filter")
+        for key, tip in (("filter", "Removes the dots with one filter over the whole picture. Takes seconds"),
+                         ("reverse", "Runs the printing process backwards. Takes a minute or more"),
+                         ("both", "Runs both, so that you can compare them")):
+            self.method.buttons[key].setToolTip(tip)
+        self.sliders, sliders = {}, QVBoxLayout()
+        sliders.setSpacing(2)
+        for name, text, tip in (
+                ("strength", "Removal strength",
+                 "Raise it if traces of dots remain; lower it to keep more fine detail"),
+                ("sharpen", "Sharpen", "Extra crispness on cleaned scans")):
+            caption, slider = QLabel(), QSlider(Qt.Horizontal)
+            slider.setRange(0, 200)
+            slider.setToolTip(tip)
+            slider.valueChanged.connect(
+                lambda value, caption=caption, text=text: caption.setText(f"{text} ({value}%)"))
+            self.sliders[name] = slider
+            sliders.addWidget(caption)
+            sliders.addWidget(slider)
+        self.reset_settings()
+        reset = QPushButton("Reset")
+        reset.setToolTip("Put both sliders back")
+        reset.clicked.connect(self.reset_settings)
+
+        self.place = Choice({"subfolder": "Subfolder", "same": "Same folder", "picked": "Picked"})
+        for key, tip in (("subfolder", f"Into a “{files.SUBFOLDER}” folder beside each scan"),
+                         ("same", "Beside each scan"), ("picked", "Into one folder that you pick")):
+            self.place.buttons[key].setToolTip(tip)
+        self.place.choose("subfolder")
+        self.place.buttons["picked"].clicked.connect(lambda: self.picked or self.choose_output())
+        self.place.chosen.connect(self.show_state)
+        self.output_label = label()
+        self.output_button = QPushButton("Change folder")
+        self.output_button.clicked.connect(self.choose_output)
+        if store:
+            self.instant.setChecked(store.value("at_once", False, bool))
+            self.picked = Path(store.value("picked")) if store.value("picked") else None
+            place = store.value("place", "subfolder")
+            if place in self.place.buttons and (place != "picked" or self.picked):
+                self.place.choose(place)
+        self.run_button = QPushButton("Remove moiré")
+        self.run_button.setObjectName("run")
+        self.run_button.clicked.connect(self.run_or_stop)
+        self.run_button.setMinimumWidth(140)       # the same size for both of its texts
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.status = label()
+
+        self.save_title = label("Step 4", "step")
+        self.save_buttons = {}
+        for method in ("filter", "reverse"):
+            button = QPushButton(f"Save {NAMES[method]}")
+            button.clicked.connect(lambda _=False, method=method: self.save([method]))
+            self.save_buttons[method] = button
+
+        def left(*widgets):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            for widget in widgets:
+                row.addWidget(widget)
+            row.addStretch()
+            return row
+
+        side = QVBoxLayout()
+        side.setContentsMargins(18, 20, 18, 16)
+        side.setSpacing(8)
+        for item in (top,
+                     14, label("Step 1", "step"), left(self.open_button, self.folder_button), self.instant,
+                     self.found, self.force,
+                     left(self.report_button),
+                     12, label("Step 2", "step"), left(self.method), 2, sliders, left(reset),
+                     12, label("Step 3", "step"), label("Save results in"), left(self.place), self.output_label,
+                     left(self.output_button), left(self.run_button),
+                     self.bar, self.status,
+                     12, self.save_title, left(*self.save_buttons.values())):
+            if isinstance(item, int):
+                side.addSpacing(item)
+            elif isinstance(item, QWidget):
+                side.addWidget(item)
+            else:
+                side.addLayout(item)
+        side.addStretch()
+        side.addWidget(label("Click or drag on the picture to move the line. Drag with the right button to move the "
+                             "picture. The wheel zooms, a double-click switches to 100%.", "small"))
+        panel = QWidget()
+        panel.setObjectName("panel")
+        panel.setLayout(side)
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(340)
+        body = QWidget()
+        row = QHBoxLayout(body)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addWidget(scroll)
+        row.addWidget(self.view, 1)
+        self.setCentralWidget(body)
+        self.show_state()
+
+    # ---- what the panel shows
+
+    def show_state(self):
+        """Make every button and text match what is open and what is running."""
+        whole, busy = bool(self.batch), self.job is not None
+        faint = not whole and self.pattern is not None and self.pattern.kind in engine.FORCED
+        unknown = not whole and self.pattern is not None and self.pattern.kind == patterns.UNKNOWN
+        if whole:
+            folders = list(dict.fromkeys(path.parent for path in self.batch))
+            self.found.setText(f"{count(len(self.batch))} in "
+                               + (str(folders[0]) if len(folders) == 1 else f"{len(folders)} folders"))
+        else:
+            self.found.setText(f"{self.path.name}\n{self.pattern.describe()}" if self.scan
+                               else "Or drop scans and folders on the window. Only scans with a moiré pattern "
+                                    "are processed.")
+        self.force.setVisible(faint)
+        self.report_button.setVisible(unknown)
+        self.output_label.setText(self.target_text())
+        self.output_button.setVisible(self.place.value() == "picked")
+        for part in (self.open_button, self.folder_button, self.instant, self.place, self.output_button, self.method,
+                     *self.sliders.values(), self.force):
+            part.setEnabled(not busy)
+        self.run_button.setText("Stop" if busy else "Remove moiré")
+        self.run_button.setEnabled(busy or whole or self.scan is not None)
+        self.bar.setVisible(busy)
+        self.status.setVisible(bool(self.status.text()))
+        self.save_title.setVisible(not whole)
+        for method, button in self.save_buttons.items():
+            button.setVisible(not whole)
+            button.setEnabled(method in self.results and not busy)
+
+    def say(self, text: str):
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
+
+    def target_text(self) -> str:
+        return {"subfolder": f"A “{files.SUBFOLDER}” folder beside each scan", "same": "The folder of each scan",
+                "picked": str(self.picked) if self.picked else "No folder picked yet"}[self.place.value()]
+
+    def ready_to_save(self) -> bool:
+        """Asks for the folder if one is to be picked and none is yet."""
+        if self.place.value() == "picked" and not self.picked:
+            self.choose_output()
+        return self.place.value() != "picked" or self.picked is not None
+
+    # ---- choices
+
+    def settings(self) -> engine.Settings:
+        return engine.Settings(**{name: slider.value() / 100 for name, slider in self.sliders.items()})
+
+    def reset_settings(self):
+        for name, slider in self.sliders.items():
+            slider.setValue(1)      # so that the caption is written even if the value was right already
+            slider.setValue(round(getattr(engine.Settings(), name) * 100))
+
+    def choose_scans(self):
+        names, _ = QFileDialog.getOpenFileNames(self, "Open scans", "", FILTER)
+        if names:
+            self.take(names)
+
+    def choose_folder(self):
+        name = QFileDialog.getExistingDirectory(self, "Choose a folder of scans")
+        if name:
+            self.take([name])
+
+    def choose_output(self):
+        name = QFileDialog.getExistingDirectory(self, "Choose where the results go")
+        if name:
+            self.picked = Path(name)
+        elif not self.picked:
+            self.place.choose("subfolder")
+        self.show_state()
+
+    def save(self, methods):
+        """Saves results of the open scan in the chosen place."""
+        if not self.ready_to_save():
+            return
+        folder, = files.target_folders([self.path], self.place.value(), self.picked)
+        try:
+            for method in methods:
+                target = files.default_output(self.path, folder, method)
+                files.save(target, replace(self.scan, pixels=self.results[method]), self.path)
+            self.say(f"Saved in {folder}")
+        except (OSError, ValueError) as error:
+            self.show_error(str(error))
+
+    def choose_report(self):
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Save the pattern report", str(report.default_output(self.path)), "Report (*.zip)")
+        if name:
+            try:
+                report.save(name, self.path, self.scan, self.pattern)
+                self.say(f"Saved {Path(name).name}")
+            except (OSError, ValueError) as error:
+                self.show_error(str(error))
+
+    def dragEnterEvent(self, event):
+        if self.job is None and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        event.acceptProposedAction()
+        names = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        # Windows Explorer waits for the end of the drop, so questions and messages come after it.
+        QTimer.singleShot(0, lambda: self.take(names, dropped=True))
+
+    def take(self, items, dropped: bool = False):
+        """Scans and folders, in any mix, that were selected or dropped. One scan is opened for comparing."""
+        if self.job is not None or not items:
+            return
+        scans, other = files.chosen_scans(items)
+        if not scans:
+            self.show_error("That file type is not supported." if other else "There are no scans in that folder."
+                            if len(items) == 1 else "There are no scans in those folders.")
+            return
+        at_once = dropped and self.instant.isChecked() and self.ready_to_save()
+        if len(scans) == 1 and not Path(items[0]).is_dir():
+            self.batch, self.at_once = [], at_once
+            self.start(Job(self, path=scans[0]))
+            return
+        self.batch = scans
+        self.say(f"{count(len(scans))} ready. Press “Remove moiré” to clean and save."
+                 + (f" {other} other files are left out." if other else ""))
+        self.show_state()
+        if at_once:
+            self.run_or_stop()
+
+    # ---- work
+
+    def run_or_stop(self):
+        if self.job is not None:
+            self.stop()
+            self.at_once = False
+            self.say("Stopped")
+            self.show_state()
+        elif self.batch:
+            if self.ready_to_save():
+                folders = files.target_folders(self.batch, self.place.value(), self.picked)
+                self.start(Job(self, self.settings(), METHODS[self.method.value()], batch=list(zip(self.batch, folders))))
+        else:
+            self.times = []
+            self.start(Job(self, self.settings(), METHODS[self.method.value()], self.force.isChecked(),
+                           self.scan, self.pattern, self.path))
+
+    def stop(self):
+        if self.job is not None:
+            self.job.blockSignals(True)
+            self.job.requestInterruption()
+            self.job.wait()
+            self.job.deleteLater()
+            self.job = None
+
+    def start(self, job: Job):
+        self.stop()
+        self.job = job
+        job.progress.connect(self.on_progress)
+        job.opened.connect(self.on_opened)
+        job.cleaned.connect(self.on_cleaned)
+        job.finished_scan.connect(self.on_finished)
+        job.finished_batch.connect(self.on_batch)
+        job.failed.connect(self.on_failed)
+        self.bar.setValue(0)
+        self.show_state()
+        job.start()
+
+    def finish(self, text: str):
+        self.job.wait()
+        self.job.deleteLater()
+        self.job = None
+        self.say(text)
+        self.show_state()
+
+    def on_progress(self, done: float, text: str):
+        self.bar.setValue(round(done * 1000))
+        self.say(text)
+
+    def on_opened(self, path, scan, pattern):
+        self.path, self.scan, self.pattern, self.results = path, scan, pattern, {}
+        self.view.show_scan(to_qimage(scan))
+        self.force.setChecked(False)
+        self.setWindowTitle(f"{path.name} – Scan Moiré Removal")
+        self.finish("")
+        if pattern.kind == patterns.UNKNOWN:
+            self.show_notice("This scan has a repeating pattern that the program does not know yet, so it will be "
+                             "left as it is.\n\nPress “Save pattern report…” and send that file to Claude "
+                             "to have the pattern added.")
+        elif self.at_once:
+            self.run_or_stop()
+
+    def on_cleaned(self, method: str, result, seconds: float):
+        if result is self.scan.pixels:
+            return
+        self.results[method] = result
+        self.view.set_result(method, to_qimage(replace(self.scan, pixels=result)))
+        self.save_buttons[method].setEnabled(True)
+        self.times.append(f"{NAMES[method]}: {seconds:.1f} s"
+                          + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else ""))
+
+    def on_finished(self):
+        text = "\n".join(self.times) or "Not processed: there is no pattern to remove"
+        if "reverse" in self.job.methods and not reverse.handles(self.pattern, self.job.force) and self.times:
+            text += "\nThere are no dots to reverse, so only the filter was used"
+        self.finish(text)
+        if self.at_once and self.results:
+            self.save(list(self.results))
+            self.say(f"{text}\n{self.status.text()}")
+        self.at_once = False
+
+    def on_batch(self, saved: int, skipped: int, problems: list, unknown: list):
+        where = self.target_text()
+        self.finish(f"{count(saved)} cleaned" + (f" and saved. {where}" if saved else "")
+                    + (f". {skipped} without a pattern to remove were skipped" if skipped else ""))
+        if unknown:
+            self.show_notice("These scans have a pattern that the program does not know yet, so they were "
+                             "skipped:\n" + "\n".join(unknown) + "\n\nTheir pattern reports (_moire-report.zip) "
+                             "are with the results. Send them to Claude to have the pattern added.")
+        if problems:
+            self.show_error("Some scans could not be cleaned:\n" + "\n".join(problems))
+
+    def on_failed(self, message: str):
+        self.at_once = False
+        self.finish("")
+        self.show_error(message)
+
+    def show_error(self, message: str):
+        QMessageBox.warning(self, "Scan Moiré Removal", message)
+
+    def show_notice(self, message: str):
+        QMessageBox.information(self, "Unknown pattern found", message)
+
+    def closeEvent(self, event):
+        self.stop()
+        if self.store:
+            self.store.setValue("at_once", self.instant.isChecked())
+            self.store.setValue("place", self.place.value())
+            self.store.setValue("picked", str(self.picked or ""))
+        event.accept()
+
+
+def run(dropped=()) -> int:
+    app = QApplication(sys.argv)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    window = Window(QSettings(QSettings.IniFormat, QSettings.UserScope, "Scan Moire Removal", "window"))
+    window.show()
+    if dropped:
+        QTimer.singleShot(0, lambda: window.take(dropped, dropped=True))
+    return app.exec()
+'''
+
+
+# ------------------------------------------------------------ descreen.card
+PARTS['descreen.card'] = r'''"""The heavy steps of the filter on the graphics card.
+
+The same formulas as in engine.apply_filter and mixtures.measure, only for many blocks at a
+time. Without a usable card, or when its memory runs out, the processor does the work.
+"""
+from __future__ import annotations
+
+import sys
+from importlib.util import find_spec
+from threading import Thread
+
+import numpy as np
+
+from . import mixtures
+
+NEEDS = 1.5e9        # bytes of free memory on the card
+BLOCKS = 4           # of the picture, filtered together
+SAMPLES = 16         # places on the page, measured together
+used = False         # whether the last step ran on the card
+
+
+def device():
+    """The graphics card, or None."""
+    if "torch" not in sys.modules and find_spec("torch") is None:
+        return None
+    try:
+        import torch
+        if torch.cuda.is_available() and torch.cuda.mem_get_info()[0] > NEEDS:
+            return torch.device("cuda")
+    except (ImportError, OSError, RuntimeError):         # a damaged installation or a missing driver
+        pass
+    return None
+
+
+def wake():
+    """Gets the card ready in the background; PyTorch takes a few seconds to start."""
+    def start():
+        card = device()
+        if card is not None:
+            import torch
+            torch.fft.irfft2(torch.fft.rfft2(torch.zeros(64, 64, device=card)))
+    Thread(target=start, daemon=True).start()
+
+
+def attempt(work, *arguments):
+    """The result of work(device, ...), or None if there is no card or it has too little memory."""
+    global used
+    used = False
+    card = device()
+    if card is None:
+        return None
+    import torch
+    try:
+        with torch.inference_mode():
+            done = work(card, *arguments)
+        used = True
+        return done
+    except torch.cuda.OutOfMemoryError:
+        return None
+    finally:
+        if card.type == "cuda":
+            torch.cuda.empty_cache()         # Reverse print and other programs may need the room
+
+
+class Reader(mixtures.Reader):
+    """The reader for a stack of blocks: every spectrum is (block, channel, frequency, frequency)."""
+
+    def __init__(self, found, size, device):
+        import torch
+        super().__init__(found, size)
+        self.torch, self.device, self.kept = torch, device, {}
+        self.tones = self.put(mixtures.TONES)
+
+    def put(self, array):
+        return self.torch.as_tensor(np.ascontiguousarray(array), device=self.device)
+
+    def once(self, key, make):
+        if key not in self.kept:
+            made = make()
+            self.kept[key] = tuple(map(self.put, made)) if isinstance(made, tuple) else self.put(made)
+        return self.kept[key]
+
+    def window(self, kx, ky, u, v, width):
+        return self.once(("window", kx, ky, u, v, width), lambda: self._window(kx, ky, u, v, width))
+
+    def read(self, spectrum, kx, ky, u, v, width):
+        rows, cols, other = self.once(("where", kx, ky), lambda: self._where(kx, ky))
+        part = spectrum[..., rows, cols]
+        part = self.torch.where(other, part.conj(), part) * self.window(kx, ky, u, v, width)
+        return self.torch.fft.ifft2(part) / self.step ** 2
+
+    def seen_from(self, group, wave):
+        fft = self.torch.fft
+        return fft.ifft2(fft.fft2(wave) * self.window(*self.place(group), group.u, group.v, self.follow))
+
+    def write(self, spectrum, wave, kx, ky):
+        def where():
+            n = self.size
+            rows, cols = (ky + self.offsets) % n, (kx + self.offsets) % n
+            keep, back = np.flatnonzero(cols <= n // 2), np.flatnonzero(-cols % n <= n // 2)
+            return rows[:, None], cols[keep][None], keep, (-rows % n)[:, None], (-cols % n)[back][None], back
+        rows, cols, keep, rows_back, cols_back, back = self.once(("write", kx, ky), where)
+        part = self.torch.fft.fft2(wave) * self.step ** 2
+        spectrum[..., rows, cols] -= part[..., keep]
+        spectrum[..., rows_back, cols_back] -= part[..., back].conj()
+
+    def shift(self, off):
+        def make():
+            line = np.arange(self.small) * self.step / self.size
+            down, across = (np.exp(2j * np.pi * o * line).astype(np.complex64) for o in (off[1], off[0]))
+            return down[:, None] * across
+        return self.once(("shift", *off), make)
+
+    def hats(self, tone):
+        """Share of each entry of TONES in a tone, along a new first dimension."""
+        torch, last = self.torch, len(self.tones) - 1
+        low = (torch.searchsorted(self.tones, tone.contiguous(), right=True) - 1).clamp(0, last - 1)
+        at = low + (tone - self.tones[low]) / (self.tones[low + 1] - self.tones[low])
+        steps = torch.arange(last + 1, device=self.device).view(-1, *[1] * tone.ndim)
+        return (1 - (at[None] - steps).abs()).clamp(0, 1)
+
+
+def _picture(torch, image, device):
+    """Channel, row, column."""
+    if image.dtype != np.uint8:
+        image = image.astype(np.int32)           # PyTorch can hardly work with 16-bit whole numbers
+    image = np.require(image, requirements="CW")           # PyTorch complains about read-only pictures
+    return torch.as_tensor(image, device=device).permute(2, 0, 1)
+
+
+def measure(device, found, image, result, places, size, inner) -> dict:
+    """The sums that mixtures.measure needs for its fits, for each channel and group."""
+    import torch
+    reader = Reader(found, size, device)
+    top = float(np.iinfo(image.dtype).max)
+    channels = image.shape[2]
+    scan = _picture(torch, image, device)
+    made = scan if result is image else _picture(torch, result, device)
+    total = {}
+
+    def spectra(picture, some):
+        return torch.fft.rfft2(torch.stack([picture[:, y:y + size, x:x + size] for y, x in some]).float() / top)
+
+    for start in range(0, len(places), SAMPLES):
+        some = places[start:start + SAMPLES]
+        spectrum = spectra(scan, some)
+        seen = spectrum if made is scan else spectra(made, some)
+        hats, groups = reader.expected(spectrum)
+        hats = hats[..., inner, inner]
+        for n, (group, waves) in enumerate(zip(found.groups, groups)):
+            real = reader.read(seen, *reader.place(group), group.u, group.v, reader.follow)[..., inner, inner]
+            weight = 1 / (real.abs() + .004)
+            basis = torch.cat([hats * (reader.seen_from(group, wave)[..., inner, inner] * weight) for wave in waves])
+            basis = basis.permute(2, 0, 1, 3, 4).reshape(channels, len(basis), -1)       # channel, curve point, pixel
+            real = (real * weight).transpose(0, 1).reshape(channels, -1, 1)
+            new = basis.conj() @ basis.mT, (basis.conj() @ real)[..., 0], (real.abs() ** 2).sum((1, 2))
+            total[n] = [a + b for a, b in zip(total[n], new)] if n in total else list(new)
+    total = {n: [a.cpu().numpy() for a in sums] for n, sums in total.items()}
+    return {(c, n): [a[c] for a in sums] for n, sums in total.items() for c in range(channels)}
+
+
+def subtract(reader, spectrum, target, strengths):
+    hats, groups = reader.expected(spectrum)
+    for group, waves, strength in zip(reader.found.groups, groups, strengths):
+        total = 0
+        for curve, wave in zip(strength, waves):         # curve: tone, channel
+            total = total + (curve[:, None, :, None, None] * hats).sum(0) * wave
+        reader.write(target, total, *reader.place(group))
+
+
+def apply_filter(device, image, chosen, scan, size, pad, response, softer, grey, rows_of, progress):
+    """engine.apply_filter for a stack of blocks at a time."""
+    import torch
+    h, w, channels = image.shape
+    step = size - 2 * pad
+    top = float(np.iinfo(image.dtype).max)
+    share = min(chosen.strength, 1.0)
+    picture = _picture(torch, image, device)
+    dotted = None if scan is None else _picture(torch, scan, device)
+    put = lambda array: torch.as_tensor(np.ascontiguousarray(array), device=device)
+    response = put(response)
+    if softer is not None:
+        softer, grey = put(softer), put(grey).view(1, 3, 1, 1)
+    if chosen.mixtures:
+        reader = Reader(chosen.mixtures, size, device)
+        strengths = [put((share * s.reshape(channels, len(g.mixtures), -1)).transpose(1, 2, 0).astype(np.complex64))
+                     for g, s in zip(chosen.mixtures.groups, chosen.mixtures.strengths)]
+    down = {y: put(rows_of(y, h))[:, None] for y in range(0, h, step)}
+    across = {x: put(rows_of(x, w))[None] for x in range(0, w, step)}
+    places = [(y, x) for y in down for x in across]
+    out = torch.empty_like(picture)
+
+    def spectra(picture, some):
+        return torch.fft.rfft2(torch.stack([picture[:, down[y], across[x]] for y, x in some]).float() / top)
+
+    for start in range(0, len(places), BLOCKS):
+        some = places[start:start + BLOCKS]
+        parts = spectra(picture, some)
+        if chosen.mixtures:
+            subtract(reader, parts if dotted is None else spectra(dotted, some), parts, strengths)
+        if softer is not None:
+            middle = (parts * grey).sum(1, keepdim=True)
+            parts = middle + (parts - middle) * softer
+        parts = torch.fft.irfft2(parts * response, s=(size, size)) * top
+        parts = (parts[..., pad:pad + step, pad:pad + step] + 0.5).clamp(0, top).to(out.dtype)
+        for (y, x), part in zip(some, parts):
+            target = out[:, y:y + step, x:x + step]
+            target[...] = part[:, :target.shape[1], :target.shape[2]]
+        if progress:
+            progress(min(1.0, (start + BLOCKS) / len(places)))
+    return out.permute(1, 2, 0).cpu().numpy().astype(image.dtype)
+'''
+
+
+# ------------------------------------------------------------ descreen.cli
+PARTS['descreen.cli'] = r'''"""Command line: python -m descreen scan.jpg folder ... [-o OUTPUT_FOLDER]"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from . import engine, files, patterns, report
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="descreen", description="Remove moiré and print dots from whole scans.")
+    parser.add_argument("inputs", nargs="+", type=Path, help="scans or folders of scans")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="output folder (default: next to each scan, with _clean_filter or _clean_reverse added)")
+    defaults = engine.Settings()
+    parser.add_argument("--strength", type=float, default=defaults.strength, help="0 to 2")
+    parser.add_argument("--sharpen", type=float, default=defaults.sharpen, help="0 to 2")
+    parser.add_argument("--reverse", action="store_true",
+                        help="run the printing process backwards instead of filtering (slower, needs PyTorch)")
+    parser.add_argument("--force", action="store_true",
+                        help="also descreen scans whose dots are faint or only in small spots")
+    args = parser.parse_args(argv)
+    settings = engine.Settings(args.strength, args.sharpen, "reverse" if args.reverse else "filter")
+
+    paths = [p for item in args.inputs for p in (files.scans_in(item) if item.is_dir() else [item])]
+    failed = 0
+    for path in paths:
+        start = time.perf_counter()
+        try:
+            scan = files.load(path)
+            pattern = patterns.detect(scan.pixels, scan.dpi)
+            result = engine.process(scan.pixels, pattern, settings, args.force)
+            target = files.default_output(path, args.output, engine.method_used(pattern, settings, args.force))
+            changed = result is not scan.pixels
+            if changed:
+                files.save(target, replace(scan, pixels=result), path)
+            note = "" if changed else " Skipped, no file written."
+            if pattern.kind == patterns.UNKNOWN:
+                extra = report.default_output(path, args.output)
+                report.save(extra, path, scan, pattern)
+                note += f" UNKNOWN PATTERN: send {extra.name} to Claude to have it added."
+        except (OSError, ValueError, RuntimeError) as error:
+            failed += 1
+            print(f"{path.name}: failed, {error}", file=sys.stderr)
+            continue
+        print(f"{path.name}{f' -> {target.name}' if changed else ''} ({time.perf_counter() - start:.1f} s). "
+              f"{pattern.describe()}.{note}")
+    if not paths:
+        print("No scans found.", file=sys.stderr)
+    return 1 if failed or not paths else 0
+'''
+
+
+# ------------------------------------------------------------ descreen.engine
+PARTS['descreen.engine'] = r'''"""Step 2: one descreen algorithm per pattern type.
+
+Each algorithm in `ALGORITHMS` turns the detected pattern into a fixed filter. The
+filter is chosen once per scan and then applied to every pixel, first to last.
+
+Rule: the descreen lands evenly on the whole image. Applying the filter is a plain
+convolution, so what happens at a pixel never depends on what is pictured there. Do
+not add clamping, edge-aware smoothing, masks or anything else that adapts to content.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from typing import Callable
+
+import numpy as np
+from scipy import fft
+from scipy.ndimage import maximum_filter, maximum_filter1d, uniform_filter, uniform_filter1d
+
+from . import card, mixtures, patterns
+from .patterns import Grid, Pattern, workers
+
+Progress = Callable[[float], None]
+
+
+class Cancelled(Exception):
+    """Raise from a progress callback to stop processing."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    strength: float = 1.0   # 0..2, how firmly the pattern is removed
+    sharpen: float = 0.0    # 0..2, extra crispness on descreened scans
+    method: str = "filter"  # or "reverse": run the printing process backwards (reverse.py)
+
+
+@dataclass(frozen=True)
+class Notch:
+    fx: float
+    fy: float
+    depth: float = 1.0
+
+
+@dataclass(frozen=True)
+class Seam:
+    """Where dots jump at a vertical scanner seam: a band beside the dot peak (fx, fy)."""
+    fx: float
+    fy: float
+    depth: float = 0.9
+
+
+@dataclass
+class Filter:
+    """What share of each frequency stays. Frequencies are in cycles per pixel."""
+    cutoff: float | None = None       # nothing at or above this stays; None keeps all
+    notches: list[Notch] = field(default_factory=list)
+    width: float = 0.003              # of the notches
+    seams: list[Seam] = field(default_factory=list)
+    strength: float = 1.0             # below 1 mixes the original back in
+    sharpen: float = 0.0
+    colour: float | None = None       # colour differences end at this frequency; brightness keeps the cutoff
+    mixtures: "mixtures.Mixtures | None" = None   # patterns of overlapping inks, calculated and subtracted
+
+    @property
+    def reach(self) -> int:
+        """How many pixels away a pixel can still have an influence worth counting."""
+        far = max((4 / end for end in (self.cutoff, self.colour) if end), default=0)
+        return int(np.ceil(max(far, 0.6 / self.width if self.notches or self.seams else 0,
+                           8 / self.mixtures.dots if self.mixtures else 0, 8)))
+
+    def response(self, fy: np.ndarray, fx: np.ndarray) -> np.ndarray:
+        square = fx ** 2 + fy ** 2
+        keep = np.ones(square.shape, np.float32)
+        if self.cutoff:
+            # A soft slope that ends exactly at the cutoff keeps edges crisp without outlines.
+            slope = np.clip((np.sqrt(square) / self.cutoff - START) / (1 - START), 0, 1)
+            keep = np.cos(slope * np.pi / 2)
+        for notch in self.notches:
+            for sign in (1, -1):
+                far = (fx - sign * notch.fx) ** 2 + (fy - sign * notch.fy) ** 2
+                keep = keep * (1 - notch.depth * np.exp(-far / (2 * self.width ** 2)))
+        for seam in self.seams:
+            for sign in (1, -1):
+                off = (fy - sign * seam.fy) ** 2
+                side = fx * np.sign(sign * seam.fx) / abs(seam.fx)
+                band = np.clip((side - SEAM_FROM) / 0.15, 0, 1)
+                keep = keep * (1 - seam.depth * band * np.exp(-off / (2 * (SEAM_WIDTH * self.width) ** 2)))
+        keep = 1 - min(self.strength, 1.0) * (1 - keep)
+        if self.sharpen:
+            keep = keep * (1 + self.sharpen * (1 - np.exp(-square / (2 * 0.12 ** 2))))
+        return keep.astype(np.float32)
+
+
+# ------------------------------------------------------------ the algorithms
+
+FORCED = (patterns.SPOTS, patterns.FAINT_TRACE)
+START = 0.3      # the slope starts at this share of the cutoff
+SHARP = 2.5      # how far a peak stands out from the spectrum around it, as a natural logarithm
+FAINTEST = 0.5   # tones of 0..255, page average; each notch adds a little texture elsewhere
+SEAM_WIDTH = 2.0 # times the width of a notch
+SEAM_FROM = 0.35  # the band starts at this share of the dot peak's fx
+MOST = 20        # notches, strongest peaks first; more of them would echo beside letters
+ARTWORK = 0.75   # share of the dot frequency up to which lettering and artwork reach
+LIGHT = 0.3      # depth of cuts straight across and down when the ink mixtures are calculated: such a cut
+                 # also takes from the edges of letters, which shows as fine lines beside them
+COLOUR = 0.4     # colour differences end at this share of the dot frequency
+GREY = np.array([0.299, 0.587, 0.114], np.float32)
+BEYOND = 1.2     # Reverse print ends at this share of the dot frequency: a print holds nothing finer
+BELOW = 0.98     # the cutoff sits this far below the dot frequency
+
+
+def _dot_frequency(pattern: Pattern) -> float:
+    """Lowest frequency of the inks' own dots; mixtures of inks lie below it."""
+    main = pattern.main
+    for g in pattern.grids:  # the diagonal of a dot grid can be stronger than its sides
+        turned = abs((g.angle - main.angle) % 90 - 45)
+        if (g.square and turned < 3 and abs(g.frequency * 2 ** 0.5 / main.frequency - 1) < 0.02
+                and g.amplitude * g.coverage > 0.4 * main.amplitude * main.coverage):
+            main = g
+            break
+    near = [g.frequency for g in pattern.grids
+            if g.square and abs(g.frequency / main.frequency - 1) < 0.1
+            and g.coverage > 0.2 * main.coverage and g.amplitude > 0.15 * main.amplitude]
+    return min(near, default=main.frequency)
+
+
+def _coarser_ink(pattern: Pattern, dots: float) -> tuple[float, list[Notch]]:
+    """Yellow is often printed with slightly coarser dots than the other inks. Its few peaks
+    can then go one by one, and the slope may end at the finer dots, which keeps more detail.
+    Returns the frequency to end at and the notches for the coarser ink."""
+    near = [g for g in pattern.grids if g.square and abs(g.frequency / dots - 1) < 0.1
+            and g.coverage > 0.2 * pattern.main.coverage and g.amplitude > 0.15 * pattern.main.amplitude]
+    coarse = [g for g in near if g.frequency < 1.02 * dots]
+    finer = [g for g in near if g.frequency >= 1.02 * dots]
+    angles = {round(g.angle / 5) for g in finer}
+    if len(coarse) != 1 or len(angles) < 2 or round(coarse[0].angle / 5) in angles:
+        return dots, []
+    return min(g.frequency for g in finer), [Notch(float(u), float(v)) for u, v in coarse[0].points]
+
+
+def _page_spectrum(image: np.ndarray, scale: int):
+    """Average strength per frequency over tiles across the page: (tones, fy, fx) or None."""
+    n = min(1024, *(s // scale for s in image.shape[:2]))
+    if n < 256:
+        return None
+    window = np.outer(np.hanning(n), np.hanning(n)).astype(np.float32)
+    span = n * scale
+    ys, xs = (np.unique(np.linspace(0, s - span, 5).astype(int)) for s in image.shape[:2])
+
+    def spectrum(place):
+        y, x = place
+        part = patterns.reduced(image[y:y + span, x:x + span], scale).astype(np.float32)
+        part = (part - part.mean((0, 1))) * window[..., None]
+        return np.abs(fft.rfft2(part, axes=(0, 1))) ** 2
+
+    with ThreadPoolExecutor(workers()) as pool:
+        total = sum(pool.map(spectrum, [(y, x) for y in ys for x in xs]))
+    tones = 8 * np.sqrt(total / (len(ys) * len(xs))) / n ** 2 * 255 / np.iinfo(image.dtype).max
+    tones = np.fft.fftshift(tones, axes=0)
+    fy, fx = (np.arange(n) - n // 2)[:, None] / n, np.arange(n // 2 + 1)[None, :] / n
+    return tones, fy, fx
+
+
+def _ink_sums(pattern: Pattern, dots: float) -> tuple[np.ndarray, np.ndarray]:
+    """Where inks can mix: all sums and differences of two and of three dot frequencies,
+    folded back as the scan's pixels do, in cycles per pixel of the reduced image."""
+    main = pattern.main
+    inks = np.array([point for g in pattern.grids
+                     if g.square and 0.9 < g.frequency / dots < 1.15
+                     and g.coverage > 0.1 * main.coverage and g.amplitude > 0.1 * main.amplitude
+                     for point in g.points]).reshape(-1, 2) * pattern.scale
+    inks = np.concatenate([inks, -inks])
+    two = (inks[:, None] + inks[None]).reshape(-1, 2)
+    three = (two[:, None] + inks[None]).reshape(-1, 2)
+    return two - np.round(two), three - np.round(three)
+
+
+def _not_lettering(point, scale: int, sums) -> bool:
+    """Lettering repeats too, straight across and down; a cut there would leave stripes beside the letters."""
+    if min(np.abs(point)) > 0.05 * np.hypot(*point):
+        return True
+    return any(np.abs(np.hypot(*(side * at - np.array(point) * scale).T)).min(initial=1) < near
+               for at, near in zip(sums, (0.006, 0.003)) for side in (1, -1))
+
+
+def _mixtures(spectrum, below: float, scale: int, sums) -> list[Notch]:
+    """Every sharp peak under the dot frequency: rosettes, and dots folded back by the scan.
+
+    They are read from the page spectrum, finely enough for narrow notches. Each peak is
+    lowered to the level around it, not beyond. Lettering and artwork can repeat too, so a
+    peak well below the dots counts only where the inks can mix.
+    """
+    tones, fy, fx = spectrum
+    n = len(fy)
+    level = 2 * np.log(tones + 1e-6)
+    radius = np.hypot(fy, fx)
+    limit = below * scale
+    inside = (radius > 0.25 * limit) & (radius < limit) & (fx > 2.5 / n) & (np.abs(fy) > 2.5 / n)
+    best = {}
+    for c in range(level.shape[2]):
+        plane = level[..., c]
+        around = (uniform_filter(plane, 25) * 625 - uniform_filter(plane, 9) * 81) / 544
+        height = np.where(tones[..., c] > FAINTEST, plane - around, 0)
+        for y, x in zip(*np.nonzero(inside & (maximum_filter(plane, 7) == plane) & (height > SHARP))):
+            steps = np.array([-14, -10, 10, 14]) / n / radius[y, x]
+            rows = np.clip(np.rint(y + fy[y, 0] * n * steps).astype(int), 0, n - 1)
+            cols = np.clip(np.rint(x + fx[0, x] * n * steps).astype(int), 0, n // 2)
+            if plane[y, x] - plane[rows, cols].max() > 1.5:  # not the streak of an edge
+                on_axis = min(abs(fy[y, 0]), fx[0, x]) < 0.09 * radius[y, x]
+                off_two, off_three = (np.hypot(at[:, 0] - fx[0, x], at[:, 1] - fy[y, 0]).min(initial=1)
+                                      for at in sums)
+                if radius[y, x] < ARTWORK * limit and off_two > 0.006 and off_three > 0.003:
+                    continue
+                if on_axis:
+                    # Lines of text also repeat, along one axis. Dots repeat along both.
+                    ty, tx = n // 2 - round(fx[0, x] * n), round(fy[y, 0] * n)
+                    if tx < 0:
+                        ty, tx = n - ty, -tx
+                    if height[max(ty - 2, 0):ty + 3, max(tx - 2, 0):tx + 3].max() < SHARP:
+                        continue
+                left = np.exp(-height[y, x] / 2)
+                best[y, x] = max(best.get((y, x), (0, 0)), (float(tones[y, x, c]), float(1 - left)))
+    strongest = sorted(best.items(), key=lambda item: -item[1][0])[:MOST]
+    return [Notch(float(fx[0, x] / scale), float(fy[y, 0] / scale), depth)
+            for (y, x), (_, depth) in strongest]
+
+
+def _jumps(image: np.ndarray, u: float, v: float, dots: float) -> np.ndarray:
+    """Columns where the dot wave (u, v) is suddenly out of step, all the way down the page."""
+    h, w = image.shape[:2]
+    reach = round(2.5 / dots)
+    apart = reach + 2
+    down = np.exp(-2j * np.pi * v * np.arange(64)) * np.hanning(64)
+    across = np.exp(-2j * np.pi * u * np.arange(w))
+
+    def smooth(wave, size):
+        return uniform_filter1d(wave.real, size) + 1j * uniform_filter1d(wave.imag, size)
+
+    def row(y):
+        part = image[y:y + 64].mean(2, dtype=np.float32)
+        part = part - uniform_filter1d(part, 4 * reach, axis=1)
+        wave = smooth(down @ part * across, 2 * reach)
+        step = np.zeros(w, complex)
+        step[apart:-apart] = wave[2 * apart:] * np.conj(wave[:-2 * apart])
+        size = np.abs(step)
+        return step / (size + np.median(size) + 1e-6)
+
+    rows = np.linspace(0, h - 64, 40).astype(int)
+    with ThreadPoolExecutor(workers()) as pool:
+        step = sum(pool.map(row, rows)) / len(rows)
+    usual = smooth(step / (np.abs(step) + 1e-9), 30 * reach)
+    jump = np.abs(np.angle(step * np.conj(usual)))
+    jump[np.abs(step) < 0.3] = 0
+    return np.flatnonzero((jump == maximum_filter1d(jump, 8 * reach)) & (jump > 0.35))
+
+
+def _evenly_spaced(places: np.ndarray, width: int) -> bool:
+    """Seams come at a fixed distance; other disturbances do not."""
+    if len(places) < 5:
+        return False
+    for first in places[:4]:
+        for gap in np.unique(np.diff(places)):
+            if width / 40 < gap < width / 4:
+                off = (places - first) / gap
+                fits = np.abs(off - np.round(off)) * gap < 0.02 * gap * (1 + np.abs(off) / 3)
+                if fits.sum() >= max(5, 0.6 * len(places), 0.6 * width / gap):
+                    return True
+    return False
+
+
+def _seams(image: np.ndarray, pattern: Pattern, dots: float) -> list[Seam]:
+    """Scanners that join strips of the page can make the dots jump at every joint, which
+    shows as thin broken lines. A jump smears each dot peak sideways, so the bands beside
+    the peaks go as well, but only on scans that have such joints."""
+    if min(image.shape[:2]) < 1000 or pattern.scale > 1:
+        return []
+    found = []
+    for g in pattern.grids:
+        if g.square and abs(g.frequency / dots - 1) < 0.1 and g.coverage > 0.3 * pattern.main.coverage:
+            for u, v in g.points:
+                u, v = (u, v) if u > 0 else (-u, -v)
+                if (min(u, abs(v)) > 0.2 * dots and u > 0.5 * dots
+                        and all(abs(v - o.fy) > 0.03 * dots for o in found)
+                        and _evenly_spaced(_jumps(image, u, v, dots), image.shape[1])):
+                    found.append(Seam(u, v))
+    return found
+
+
+def _grid_notches(grids: list[Grid], found: list[Notch], width: float) -> list[Notch]:
+    """Notches for detected grids that the page-wide average is too faint to show."""
+    extra = []
+    for g in grids:
+        for fx, fy in g.points:
+            if all(min(np.hypot(fx - s * o.fx, fy - s * o.fy) for s in (1, -1)) > 1.5 * width for o in found):
+                extra.append(Notch(fx, fy))
+    return extra
+
+
+def _straight(notch: Notch) -> bool:
+    return min(abs(notch.fx), abs(notch.fy)) < 0.05 * np.hypot(notch.fx, notch.fy)
+
+
+def _dots(pattern: Pattern, image, strength: float) -> Filter:
+    """Print dots, one ink or several: remove their frequency and all above it, and the
+    separate peaks where inks mix. Detail that is coarser than the dots stays."""
+    dots = _dot_frequency(pattern)
+    finest, coarse = _coarser_ink(pattern, dots)
+    cutoff = BELOW * finest / max(strength, 1.0)
+    width = min(0.003, 0.009 * dots)
+    spectrum = _page_spectrum(image, pattern.scale)
+    notches = _mixtures(spectrum, BELOW * dots, pattern.scale, _ink_sums(pattern, dots)) if spectrum else []
+    seams = _seams(image, pattern, dots) if pattern.kind in (patterns.SINGLE, patterns.ROSETTE) else []
+    sums = _ink_sums(pattern, dots)
+    local = [g for g in pattern.grids if g.frequency < cutoff and g.amplitude >= 3
+             and g.coverage >= (0.03 if g.square else 0.25)
+             and (g.frequency > ARTWORK * cutoff or not g.square or _not_lettering(g.points[0], pattern.scale, sums))]
+    notches += coarse
+    extra = _grid_notches(local, notches, width)
+    chosen = Filter(cutoff, notches, width, seams)
+    chosen.colour = COLOUR * dots / max(strength, 1.0)
+    if pattern.kind != patterns.SINGLE:
+        found = mixtures.find(pattern, dots)
+        chosen.mixtures = mixtures.measure(found, image) if found else None
+    if chosen.mixtures:
+        extra = [replace(n, depth=LIGHT) if _straight(n) and np.hypot(n.fx, n.fy) < 0.8 * dots else n for n in extra]
+    chosen.notches += extra
+    return chosen
+
+
+def _lines(pattern: Pattern, image, strength: float) -> Filter:
+    """Parallel lines or bands already baked into the scan: only their own frequencies."""
+    points = [Notch(fx, fy) for g in pattern.grids if g.amplitude > patterns.VISIBLE for fx, fy in g.points]
+    return Filter(None, _exact(image, points[:16]))
+
+
+def _exact(image: np.ndarray, notches: list[Notch]) -> list[Notch]:
+    """Measure peak positions finely enough for a narrow notch."""
+    n = min(1024, *image.shape[:2])
+    window = np.outer(np.hanning(n), np.hanning(n)).astype(np.float32)
+    total = np.zeros((n, n // 2 + 1), np.float32)
+    ys, xs = (np.unique(np.linspace(0, s - n, 3).astype(int)) for s in image.shape[:2])
+    for y in ys:
+        for x in xs:
+            part = image[y:y + n, x:x + n].mean(2, dtype=np.float32)
+            total += np.abs(fft.rfft2((part - part.mean()) * window, workers=workers())) ** 2
+    found = []
+    reach = max(1, n // 256)  # as far as the detector can be off
+    near = np.arange(-reach, reach + 1)
+    for notch in notches:
+        fx, fy = (notch.fx, notch.fy) if notch.fx >= 0 else (-notch.fx, -notch.fy)
+        rows, cols = round(fy * n) + near, round(fx * n) + near
+        box = total[np.ix_(rows % n, np.abs(cols) % (n // 2 + 1))]
+        i, j = np.unravel_index(box.argmax(), box.shape)
+        found.append(Notch(cols[j] / n, rows[i] / n))
+    return found
+
+
+def _stochastic(pattern: Pattern, image, strength: float) -> Filter:
+    """Random dots have no fixed frequency, so all fine texture is averaged."""
+    return Filter(0.27 / max(strength, 1.0))
+
+
+ALGORITHMS: dict[str, Callable[[Pattern, np.ndarray, float], Filter]] = {
+    patterns.SINGLE: _dots,
+    patterns.ROSETTE: _dots,
+    patterns.UNDERSAMPLED: _dots,
+    patterns.SOFTENED: _dots,
+    patterns.LINES: _lines,
+    patterns.COARSE: _lines,
+    patterns.STOCHASTIC: _stochastic,
+}
+
+
+def plan(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
+         force: bool = False) -> Filter | None:
+    """The filter for this scan, or None if the scan must stay as it is.
+
+    `force` also descreens a scan that only has dots in small or faint spots.
+    """
+    kind = pattern.kind
+    if force and kind in FORCED:
+        kind = patterns.SOFTENED if pattern.main.frequency > 0.35 else patterns.ROSETTE
+    if kind not in ALGORITHMS or settings.strength <= 0:
+        return None
+    result = ALGORITHMS[kind](pattern, image, settings.strength)
+    result.strength, result.sharpen = settings.strength, settings.sharpen
+    return result
+
+
+def leftovers(result: np.ndarray, scan: np.ndarray, pattern: Pattern, chosen: Filter) -> Filter:
+    """What removes the pattern that is still in a `result` made from the scan another way: the
+    same narrow cuts, and the dots and their mixtures as far as they show in the result."""
+    dots = _dot_frequency(pattern)
+    found = mixtures.find(pattern, dots, single=True)
+    notches = chosen.notches + [Notch(*at, depth=0.8) for at in _echoes(pattern, dots, chosen.width)]
+    return Filter(BEYOND * dots, notches, chosen.width, strength=chosen.strength, colour=chosen.colour,
+                  mixtures=mixtures.measure(found, scan, result) if found else None)
+
+
+def _echoes(pattern: Pattern, dots: float, width: float) -> list[tuple[float, float]]:
+    """Dots with sharp edges hold finer waves too. Those too fine for the pixels come back as coarse
+    ones: here all up to the fourth that land below the dots."""
+    found = []
+    for g in pattern.grids:
+        if g.square and 0.9 < g.frequency / dots < 1.15 and g.coverage > 0.1 * pattern.main.coverage:
+            a, b = np.array(g.points[:2])
+            for i, j in ((2, 0), (0, 2), (1, 1), (1, -1), (3, 0), (0, 3), (2, 1), (2, -1), (1, 2), (1, -2),
+                         (4, 0), (0, 4), (2, 2), (2, -2), (3, 1), (3, -1), (1, 3), (1, -3)):
+                at = i * a + j * b
+                back = at - np.round(at)
+                if np.abs(back - at).max() > 0.5 and 0.6 < np.hypot(*back) / dots < 1:
+                    # wider than one notch, for an echo is less sharp than the dots
+                    found += [tuple(back + width * np.array(off)) for off in ((0, 0), (1.5, 0), (-1.5, 0), (0, 1.5), (0, -1.5))]
+    return found
+
+
+# ------------------------------------------------------------ applying it
+
+def apply_filter(image: np.ndarray, chosen: Filter, progress: Progress | None = None,
+                 scan: np.ndarray | None = None) -> np.ndarray:
+    """Convolve the complete image with the filter.
+
+    The ink dots are read from the `scan`, if the image is something already made from it.
+
+    The work is cut into overlapping blocks so that all cores are busy and memory stays
+    low. Every block gets the same filter and overlaps by more than the filter's reach,
+    so the result is that of one pass over the whole image, without seams.
+    """
+    h, w, channels = image.shape
+    pad = chosen.reach
+    size = fft.next_fast_len(max(1024, 4 * pad), real=True)
+    if chosen.mixtures:
+        while size % chosen.mixtures.step:
+            size = fft.next_fast_len(size + 1, real=True)
+    step = size - 2 * pad
+    response = chosen.response(np.fft.fftfreq(size).astype(np.float32)[:, None],
+                               np.fft.rfftfreq(size).astype(np.float32)[None, :])
+    top = np.float32(np.iinfo(image.dtype).max)
+
+    def rows_of(start, length):
+        """Indexes start - pad .. start + step + pad, mirrored at the edges."""
+        at = np.arange(start - pad, start - pad + size) % (2 * length)
+        return np.where(at < length, at, 2 * length - 1 - at)
+
+    coloured = chosen.colour and channels == 3
+    if coloured:
+        across = np.hypot(np.fft.fftfreq(size)[:, None], np.fft.rfftfreq(size)[None, :])
+        softer = np.cos(np.clip((across / chosen.colour - START) / (1 - START), 0, 1) * np.pi / 2)
+        softer = (1 - min(chosen.strength, 1.0) * (1 - softer)).astype(np.float32)
+
+    out = card.attempt(card.apply_filter, image, chosen, scan, size, pad, response, softer if coloured else None, GREY,
+                       rows_of, progress)
+    if out is not None:
+        return out
+    out = np.empty_like(image)
+    if chosen.mixtures:
+        reader = mixtures.Reader(chosen.mixtures, size)
+
+    def block(place):
+        y, x, wanted = place
+        here = np.ix_(rows_of(y, h), rows_of(x, w))
+        parts = []
+        for c in wanted:
+            part = fft.rfft2(image[..., c][here].astype(np.float32) / top, overwrite_x=True)
+            if chosen.mixtures:
+                dots = part if scan is None else fft.rfft2(scan[..., c][here].astype(np.float32) / top, overwrite_x=True)
+                mixtures.subtract(reader, dots, c, part, min(chosen.strength, 1.0))
+            parts.append(part)
+        if coloured:       # printed dots are uneven, which shows as coloured grain; the eye needs no fine colour
+            grey = sum(share * part for share, part in zip(GREY, parts))
+            parts = [grey + (part - grey) * softer for part in parts]
+        for c, part in zip(wanted, parts):
+            part = fft.irfft2(part * response, s=(size, size), overwrite_x=True) * top
+            target = out[y:y + step, x:x + step, c]
+            part = part[pad:pad + target.shape[0], pad:pad + target.shape[1]]
+            # The file format holds no tones beyond black and white.
+            target[...] = np.clip(part + 0.5, 0, top)
+
+    together = [range(channels)] if coloured else [(c,) for c in range(channels)]
+    places = [(y, x, c) for y in range(0, h, step) for x in range(0, w, step) for c in together]
+    with ThreadPoolExecutor(workers()) as pool:
+        waiting = [pool.submit(block, place) for place in places]
+        try:
+            for done, job in enumerate(waiting, 1):
+                job.result()
+                if progress:
+                    progress(done / len(waiting))
+        finally:
+            for job in waiting:
+                job.cancel()
+    return out
+
+
+def method_used(pattern: Pattern, settings: Settings, force: bool = False) -> str:
+    """"filter" or "reverse". Patterns without print dots always get the filter."""
+    from . import reverse
+    return "reverse" if settings.method == "reverse" and reverse.handles(pattern, force) else "filter"
+
+
+def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
+            force: bool = False, progress: Progress | None = None) -> np.ndarray:
+    """Descreen a complete scan. A scan without moiré is returned as the same object."""
+    if method_used(pattern, settings, force) == "reverse":
+        from . import reverse
+        return reverse.process(image, pattern, settings, force, progress)
+    if progress:
+        progress(0.0)
+    chosen = plan(image, pattern, settings, force)
+    if chosen is None:
+        return image
+    return apply_filter(image, chosen, progress)
+'''
+
+
+# ------------------------------------------------------------ descreen.files
+PARTS['descreen.files'] = r'''"""Reading and writing scans without losing resolution, colour profile or metadata."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageOps
+
+Image.MAX_IMAGE_PIXELS = None  # large scans are normal here
+
+EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp")
+SUFFIXES = {"filter": "_clean_filter", "reverse": "_clean_reverse"}
+
+
+@dataclass
+class Scan:
+    pixels: np.ndarray            # H×W×C, uint8 or uint16
+    mode: str
+    info: dict = field(default_factory=dict)
+
+    @property
+    def dpi(self) -> float | None:
+        dpi = self.info.get("dpi")
+        return float(dpi[0]) if dpi and dpi[0] > 1 else None
+
+
+def load(path: str | Path) -> Scan:
+    with Image.open(path) as image:
+        info = {k: image.info[k] for k in ("dpi", "icc_profile") if image.info.get(k)}
+        image = ImageOps.exif_transpose(image)
+        exif = image.getexif().tobytes()
+        if exif:
+            info["exif"] = exif
+        if image.mode in ("1", "P", "PA", "RGBA", "LA", "YCbCr", "LAB", "HSV"):
+            if image.mode == "1":
+                image = image.convert("L")
+            elif image.has_transparency_data:
+                flat = Image.new("RGBA", image.size, "white")
+                flat.alpha_composite(image.convert("RGBA"))
+                image = flat.convert("RGB")
+            else:
+                image = image.convert("RGB")
+        if image.mode.startswith("I;16"):
+            pixels, mode = np.asarray(image).astype(np.uint16), "I;16"
+        elif image.mode in ("L", "RGB", "CMYK"):
+            pixels, mode = np.asarray(image), image.mode
+        else:
+            raise ValueError(f"unsupported pixel format {image.mode}")
+    if pixels.ndim == 2:
+        pixels = pixels[..., None]
+    return Scan(pixels, mode, info)
+
+
+def save(path: str | Path, scan: Scan, source: str | Path | None = None) -> None:
+    path = Path(path)
+    if source and path.exists() and path.samefile(source):
+        raise ValueError("this would overwrite the original scan; choose another name")
+    kind = path.suffix.lower()
+    if kind not in EXTENSIONS:
+        raise ValueError(f"unsupported file type '{path.suffix}'")
+    pixels = scan.pixels[..., 0] if scan.pixels.shape[2] == 1 else scan.pixels
+    options = dict(scan.info)
+    if kind in (".jpg", ".jpeg", ".webp", ".bmp") and pixels.dtype == np.uint16:
+        pixels = (pixels // 257).astype(np.uint8)
+    image = Image.fromarray(pixels, "CMYK") if scan.mode == "CMYK" else Image.fromarray(pixels)
+    if scan.mode == "CMYK" and kind in (".png", ".bmp", ".webp"):
+        raise ValueError("CMYK scans can be saved as JPEG or TIFF only")
+    if kind in (".jpg", ".jpeg"):
+        options.update(quality=97, subsampling=0)
+    elif kind in (".tif", ".tiff"):
+        options.update(compression="tiff_lzw")
+        options.pop("exif", None)  # its TIFF tags would clash with the new file's own
+    elif kind == ".webp":
+        options.update(quality=97)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path, **options)
+
+
+def default_output(source: str | Path, folder: str | Path | None = None, method: str = "filter") -> Path:
+    source = Path(source)
+    return Path(folder or source.parent) / f"{source.stem}{SUFFIXES[method]}{source.suffix}"
+
+
+def scans_in(folder: str | Path) -> list[Path]:
+    made_here = ("_clean", *SUFFIXES.values())      # "_clean" was used up to 0.8.3
+    return sorted(p for p in Path(folder).iterdir()
+                  if p.is_file() and p.suffix.lower() in EXTENSIONS and not p.stem.endswith(made_here))
+
+
+SUBFOLDER = "clean"
+
+
+def chosen_scans(items) -> tuple[list[Path], int]:
+    """The scans in a mix of files and folders, each once, and how many files are no scans."""
+    found, other = {}, 0
+    for item in map(Path, items):
+        inside = scans_in(item) if item.is_dir() else [item] if item.suffix.lower() in EXTENSIONS else None
+        if inside is None:
+            other += 1
+        for path in inside or ():
+            found.setdefault(path.absolute(), path)
+    return list(found.values()), other
+
+
+def target_folders(paths: list[Path], place: str = "subfolder", picked: Path | None = None) -> list[Path]:
+    """Where the result of each scan goes: into a "subfolder" beside it, the "same" folder, or the "picked" one.
+
+    Scans from different folders often have the same name. In a picked folder those go into
+    subfolders named after where they come from, so that none replaces another.
+    """
+    if place == "same":
+        return [path.parent for path in paths]
+    if place == "subfolder":
+        return [path.parent / SUBFOLDER for path in paths]
+    names = [path.name.lower() for path in paths]
+    given: dict[str, Path] = {}         # subfolder -> the folder it stands for
+    targets = []
+    for path, name in zip(paths, names):
+        if names.count(name) == 1:
+            targets.append(picked)
+            continue
+        base = path.absolute().parent.name or "scans"
+        label, n = base, 1
+        while given.setdefault(label.lower(), path.absolute().parent) != path.absolute().parent:
+            n += 1
+            label = f"{base} ({n})"
+        targets.append(picked / label)
+    return targets
+'''
+
+
+# ------------------------------------------------------------ descreen.grain
+PARTS['descreen.grain'] = r'''"""Grain: what is left when the dots are gone, because printed dots are uneven in size and shape.
+
+It is random, so it cannot be calculated from the dot grid. But its strength at every
+frequency and tone can be measured in the calm places of the page. The picture is cut into
+small overlapping squares, each is split into frequencies, and what is no stronger than the
+grain is taken out, while lines and edges stand far above it and stay.
+
+Rule: one table for the page and one formula for every square, from first to last.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from scipy import fft
+from scipy.ndimage import gaussian_filter
+
+from . import patterns
+
+TONES = np.array([0, .1, .2, .35, .55, .8, 1.0], np.float32)
+PLAIN = .02                      # squares with more change than this between their quarters hold a picture
+CALM, CALM_SHARE = .3, .1485     # the quietest 30% of the plain squares; for pure grain, up to this share of its power
+KEEP = .45                       # of the grain; with less, patches and streaks appear, as in a strongly compressed JPEG
+TOGETHER = 1.4                   # neighbouring frequencies decide together; if each decides alone, streaks appear
+MOST = 500.0                     # times the grain: a strong frequency speaks for its neighbours only up to this
+ENOUGH = 200                     # squares, to measure a tone
+
+
+def _share(tone):
+    at = np.interp(tone, TONES, np.arange(len(TONES)))
+    return np.clip(1 - np.abs(at[..., None] - np.arange(len(TONES))), 0, 1).astype(np.float32)
+
+
+def _squares(plane, n, step):
+    return np.lib.stride_tricks.sliding_window_view(plane, (n, n))[::step, ::step]
+
+
+def _measure(plane, n):
+    squares = _squares(plane, n, n // 2).reshape(-1, n, n)
+    squares = squares[::max(1, len(squares) // 60000)]
+    coarse = squares.reshape(-1, 4, n // 4, 4, n // 4).mean((2, 4))
+    squares = squares[coarse.std((1, 2)) < PLAIN]        # letters, edges and texture would pass for strong grain
+    if len(squares) < ENOUGH:
+        return None
+    tone = squares.mean((1, 2))
+    power = fft.dctn(squares, axes=(1, 2), norm="ortho", workers=patterns.workers()) ** 2
+    nearest = np.abs(tone[:, None] - TONES).argmin(1)
+    known = [k for k in range(len(TONES)) if (nearest == k).sum() >= ENOUGH]
+    if not known:
+        return None
+    table = {k: np.quantile(power[nearest == k], CALM, axis=0) / CALM_SHARE for k in known}
+    return np.stack([table[min(known, key=lambda j: abs(j - k))] for k in range(len(TONES))]).astype(np.float32)
+
+
+def remove(plane: np.ndarray, dots: float, strength: float = 1.0) -> np.ndarray:
+    """Takes the grain out of one plane of brightness, 0..1. `dots` is the dot frequency."""
+    n = 16
+    while n * dots < 2.8:
+        n *= 2
+    step = n // 4
+    h, w = plane.shape
+    if min(h, w) < 2 * n:
+        return plane
+    table = _measure(plane, n)
+    if table is None:
+        return plane
+    full = np.pad(plane.astype(np.float32), ((n, 2 * n), (n, 2 * n)), mode="symmetric")
+    window = np.hanning(n + 2)[1:-1].astype(np.float32)
+    window = np.outer(window, window)
+
+    def row(y):
+        squares = _squares(full[y:y + n], n, step)[0]
+        parts = fft.dctn(squares, axes=(1, 2), norm="ortho")
+        grain = np.tensordot(_share(squares.mean((1, 2))), table, 1)
+        over = np.minimum(parts ** 2 / np.maximum(grain, 1e-12), MOST)
+        over[:, 0, 0] = 1                                    # the tone itself
+        over = gaussian_filter(over, (0, TOGETHER, TOGETHER), mode="nearest")
+        stay = np.maximum(1 - strength / np.maximum(over, 1e-6), KEEP)
+        stay[:, 0, 0] = 1
+        parts = fft.idctn(parts * stay, axes=(1, 2), norm="ortho") * window
+        out, weight = np.zeros((n, full.shape[1]), np.float32), np.zeros(full.shape[1], np.float32)
+        for first in range(4):
+            some = parts[first::4]
+            left = first * step
+            out[:, left:left + len(some) * n] += some.transpose(1, 0, 2).reshape(n, -1)
+            weight[left:left + len(some) * n] += np.tile(window[n // 2], len(some))
+        return y, out, weight
+
+    total = np.zeros_like(full)
+    weight = np.zeros_like(full)
+    with ThreadPoolExecutor(patterns.workers()) as pool:
+        for y, out, across in pool.map(row, range(0, full.shape[0] - n + 1, step)):
+            total[y:y + n] += out
+            weight[y:y + n] += np.outer(window[:, n // 2] / window[n // 2, n // 2], across)
+    return (total / np.maximum(weight, 1e-6))[n:n + h, n:n + w]
+'''
+
+
+# ------------------------------------------------------------ descreen.mixtures
+PARTS['descreen.mixtures'] = r'''"""Patterns that arise where the dots of two inks overlap (rosettes).
+
+Overlapping inks multiply, so two dot waves also make a wave at the sum or difference of
+their frequencies. That wave is coarser than the dots and fades in and out with them, so
+where a dark area is small or shades into a light one, no narrow frequency cut can hold it.
+It can be calculated instead: read each ink's dot wave from the scan, multiply the two, and
+subtract the result. How strong the mixture is for each tone is measured once per page.
+
+Rule: one formula with the same numbers for every pixel. No masks, no edge detection.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from itertools import combinations, combinations_with_replacement
+
+import numpy as np
+from scipy import fft
+
+from . import patterns
+
+TONES = np.array([0, .08, .2, .4, .7, 1.0], np.float32)   # the strength is measured at these and runs straight between
+SMOOTH = 2.2       # the dot waves are followed over this many dot periods
+LOWEST = 0.25      # mixtures coarser than this share of the dot frequency are left alone
+HIGHEST = 0.98
+EXPLAINS = 0.03    # share of the wave that the formula must explain, else it is left out
+FLOOR = 0.05
+SAME = 2.5         # mixtures closer than this many widths of a wave cannot be told apart
+USUAL = 3.0        # strength
+TOGETHER = 4       # at most so many mixtures are fitted at one place
+MOST_BLOCKS = 160
+
+
+@dataclass
+class Group:
+    """Mixtures that fall on the same frequency (u, v). A mixture is a tuple of (wave, sign)."""
+    u: float
+    v: float
+    mixtures: list[tuple]
+
+
+@dataclass
+class Mixtures:
+    dots: float
+    waves: np.ndarray                     # one row per dot wave: cycles per pixel
+    groups: list[Group]
+    strengths: list | None = None         # per group: channel x (mixture * tone)
+
+    @property
+    def step(self) -> int:
+        """The waves are smooth, so it is enough to follow them at every 2nd, 4th, .. pixel."""
+        return 2 ** max(0, int(np.floor(np.log2(1.13 / self.dots))))
+
+
+def find(pattern, dots: float, single: bool = False) -> Mixtures | None:
+    """All mixtures of two or three dot waves that are coarser than the dots; `single` adds the dots themselves."""
+    main = pattern.main
+    grids = [g for g in pattern.grids if g.square and 0.9 < g.frequency / dots < 1.15
+             and g.coverage > 0.1 * main.coverage and g.amplitude > 0.1 * main.amplitude]
+    own = []             # the same grid can be listed twice with slightly different numbers
+    for g in sorted(grids, key=lambda g: -g.amplitude * g.coverage):
+        if all(abs((g.angle - o.angle + 45) % 90 - 45) > 5 for o in own):
+            own.append(g)
+    waves = [(n, np.array(p)) for n, g in enumerate(own[:4]) for p in g.points]
+    ends = [(n, sign) for n in range(len(waves)) for sign in (1, -1)]
+    choices = list(combinations(ends, 2)) + list(combinations_with_replacement(ends, 3))
+    width = SAME / (2 * np.pi * SMOOTH / dots)
+    groups = [Group(*p, [((i, 1),)]) for i, (_, p) in enumerate(waves)] if single else []
+    for mix in choices:
+        if any((n, -sign) in mix for n, sign in mix) or len({waves[n][0] for n, _ in mix}) < 2:
+            continue     # a wave with its own mirror image is no pattern; one ink alone makes no rosette
+        at = sum(sign * waves[n][1] for n, sign in mix)
+        at = at - np.round(at)
+        if not LOWEST < np.hypot(*at) / dots < HIGHEST or at[0] < -1e-9 or (abs(at[0]) <= 1e-9 and at[1] < 0):
+            continue
+        for g in groups:
+            for flip in (1, -1):
+                if np.hypot(flip * at[0] - g.u, flip * at[1] - g.v) < width:
+                    if len(g.mixtures) < TOGETHER:
+                        g.mixtures.append(tuple((n, flip * sign) for n, sign in mix))
+                    break
+            else:
+                continue
+            break
+        else:
+            groups.append(Group(*at, [mix]))
+    return Mixtures(dots, np.array([p for _, p in waves]), groups) if groups else None
+
+
+class Reader:
+    """Reads and writes waves in the spectrum of a square block."""
+
+    def __init__(self, found: Mixtures, size: int):
+        self.found, self.size, self.step = found, size, found.step
+        self.small = size // self.step
+        self.offsets = np.rint(np.fft.fftfreq(self.small) * self.small).astype(int)
+        self.bins = np.rint(found.waves * size).astype(int)
+        self.follow = 1 / (2 * np.pi * SMOOTH / found.dots)
+        self.level = 2 * self.follow
+        self.at = {}
+
+    def _where(self, kx, ky):
+        if (kx, ky) not in self.at:
+            n = self.size
+            rows, cols = (ky + self.offsets) % n, (kx + self.offsets) % n
+            other = cols > n // 2
+            r = np.where(other[None], (-rows[:, None]) % n, rows[:, None])
+            c = np.broadcast_to(np.where(other, n - cols, cols)[None], r.shape)
+            self.at[kx, ky] = r, c, other
+        return self.at[kx, ky]
+
+    def _window(self, kx, ky, u, v, width):
+        fx = (kx + self.offsets) / self.size - u
+        fy = (ky + self.offsets) / self.size - v
+        return (np.exp(-fy ** 2 / (2 * width ** 2))[:, None] * np.exp(-fx ** 2 / (2 * width ** 2))[None]).astype(np.float32)
+
+    def read(self, spectrum, kx, ky, u, v, width):
+        rows, cols, other = self._where(kx, ky)
+        part = spectrum[rows, cols]
+        part = np.where(other[None], part.conj(), part) * self._window(kx, ky, u, v, width)
+        return fft.ifft2(part, overwrite_x=True) / self.step ** 2
+
+    def seen_from(self, group, wave):
+        """A computed wave as `read` would show it, which looks only near the group's frequency."""
+        window = self._window(*self.place(group), group.u, group.v, self.follow)
+        return fft.ifft2(fft.fft2(wave) * window)
+
+    def write(self, spectrum, wave, kx, ky):
+        """Subtracts the real wave whose half with positive frequency is `wave`."""
+        part = fft.fft2(wave) * self.step ** 2
+        n = self.size
+        rows, cols = (ky + self.offsets) % n, (kx + self.offsets) % n
+        keep = cols <= n // 2
+        spectrum[rows[:, None], cols[keep][None]] -= part[:, keep]
+        rows, cols = -rows % n, -cols % n
+        keep = cols <= n // 2
+        spectrum[rows[:, None], cols[keep][None]] -= part[:, keep].conj()
+
+    def place(self, group):
+        """Which bin of the spectrum the group is read from and written to."""
+        return round(group.u * self.size), round(group.v * self.size)
+
+    def expected(self, spectrum):
+        """The shares of the tones, and for each group its waves, computed from the dot waves."""
+        tone = self.read(spectrum, 0, 0, 0, 0, self.level).real.clip(0, 1)
+        less = 1 / (tone + FLOOR)
+        waves = {}
+        for n, at in enumerate(self.found.waves):
+            waves[n, 1] = self.read(spectrum, *self.bins[n], *at, self.follow)
+            waves[n, -1] = waves[n, 1].conj()
+        products = {}
+        groups = []
+        for group in self.found.groups:
+            found = []
+            for mix in group.mixtures:
+                if mix[:2] not in products:
+                    products[mix[:2]] = waves[mix[0]] * waves[mix[1]] * less if len(mix) > 1 else waves[mix[0]]
+                wave = products[mix[:2]]
+                for end in mix[2:]:
+                    wave = wave * waves[end] * less
+                off = sum(sign * self.bins[n] for n, sign in mix) - self.place(group)
+                off = (off + self.size // 2) % self.size - self.size // 2
+                if off.any():
+                    wave = wave * self.shift(off)
+                found.append(wave)
+            groups.append(found)
+        return self.hats(tone), groups
+
+    def shift(self, off):
+        """Moves a wave by whole bins of the spectrum."""
+        line = np.arange(self.small) * self.step / self.size
+        down, across = (np.exp(2j * np.pi * o * line).astype(np.complex64) for o in (off[1], off[0]))
+        return down[:, None] * across
+
+    def hats(self, tone):
+        """Share of each entry of TONES in a tone: a straight line between neighbours."""
+        at = np.interp(tone, TONES, np.arange(len(TONES)))
+        return np.clip(1 - np.abs(at[None] - np.arange(len(TONES)).reshape(-1, *[1] * tone.ndim)), 0, 1).astype(np.float32)
+
+
+def measure(found: Mixtures, image: np.ndarray, result: np.ndarray | None = None) -> Mixtures | None:
+    """Fits the strengths, for the scan itself or for a `result` made from it."""
+    result = image if result is None else result
+    h, w, channels = image.shape
+    size = 512 if min(h, w) >= 512 else 256
+    if min(h, w) < size:
+        return None
+    reader = Reader(found, size)
+    top = np.float32(np.iinfo(image.dtype).max)
+    skip = int(np.ceil(3 * SMOOTH / found.dots / found.step))
+    inner = slice(skip, reader.small - skip)
+
+    def look(place):
+        y, x = place
+        sums = {}
+        for c in range(channels):
+            spectrum = fft.rfft2(image[y:y + size, x:x + size, c].astype(np.float32) / top)
+            seen = spectrum if result is image else fft.rfft2(result[y:y + size, x:x + size, c].astype(np.float32) / top)
+            hats, groups = reader.expected(spectrum)
+            hats = hats[:, inner, inner]
+            for n, (group, waves) in enumerate(zip(found.groups, groups)):
+                real = reader.read(seen, *reader.place(group), group.u, group.v, reader.follow)[inner, inner].ravel()
+                weight = 1 / (np.abs(real) + .004)        # letters and edges must not decide
+                basis = np.concatenate([hats * reader.seen_from(group, wave)[inner, inner] for wave in waves]).reshape(len(waves) * len(hats), -1) * weight
+                real = real * weight
+                sums[c, n] = basis.conj() @ basis.T, basis.conj() @ real, (np.abs(real) ** 2).sum()
+        return sums
+
+    ys, xs = (range(0, s - size + 1, size // 2) for s in (h, w))
+    places = [(y, x) for y in ys for x in xs]
+    places = places[::int(np.ceil(len(places) / MOST_BLOCKS))]
+    from . import card
+    total = card.attempt(card.measure, found, image, result, places, size, inner)
+    if total is None:
+        total = {}
+        with ThreadPoolExecutor(patterns.workers()) as pool:
+            for sums in pool.map(look, places):
+                for key, new in sums.items():
+                    total[key] = [a + b for a, b in zip(total[key], new)] if key in total else list(new)
+    tones = len(TONES)
+    count_of = len(places) * (reader.small - 2 * skip) ** 2
+    change = np.diff(np.eye(tones), axis=0)
+    groups, strengths = [], []
+    for n, group in enumerate(found.groups):
+        count = len(group.mixtures)
+        fits = np.zeros((channels, count * tones), np.complex64)
+        for c in range(channels):
+            left, right, power = total[c, n]
+            size_of = np.repeat([np.trace(left[k:k + tones, k:k + tones]).real / tones
+                                 for k in range(0, count * tones, tones)], tones) + 1e-12
+            # Overlapping layers of ink give strengths of about 1 to 3. Large ones would only fit chance.
+            alike = np.pi * (2 * SMOOTH / found.dots / found.step) ** 2      # neighbours that say the same
+            doubt = alike * power / max(count_of, 1) / USUAL ** 2
+            steady = left + doubt * np.eye(count * tones) + np.diag(size_of) @ np.kron(np.eye(count), 1e-3 * change.T @ change + 1e-4 * np.eye(tones))
+            fit = np.linalg.solve(steady, right)
+            if (2 * (fit.conj() @ right) - fit.conj() @ left @ fit).real > EXPLAINS * power:
+                fits[c] = fit
+        if fits.any():
+            groups.append(group)
+            strengths.append(fits)
+    return Mixtures(found.dots, found.waves, groups, strengths) if groups else None
+
+
+def subtract(reader: Reader, spectrum, channel: int, target=None, share: float = 1.0):
+    """Removes the calculated mixtures from the spectrum of a block (or from `target`, made from it)."""
+    target = spectrum if target is None else target
+    hats, groups = reader.expected(spectrum)
+    hats = hats.reshape(len(hats), -1)
+    for group, waves, strength in zip(reader.found.groups, groups, reader.found.strengths):
+        curves = (share * strength[channel].reshape(len(waves), -1)).astype(np.complex64)
+        total = sum((curve @ hats).reshape(wave.shape) * wave for curve, wave in zip(curves, waves) if curve.any())
+        if not np.isscalar(total):
+            reader.write(target, total, *reader.place(group))
+'''
+
+
+# ------------------------------------------------------------ descreen.patterns
+PARTS['descreen.patterns'] = r'''"""Step 1: find out whether a scan has moiré, and which type.
+
+The scan is cut into tiles and each tile's 2D spectrum is searched for the marks a
+print screen leaves: sharp peaks that repeat after a quarter turn, because a dot
+grid is square. Peaks that return at the same place in many tiles belong to the
+print; a pattern in one part of the picture (a mesh, a fence, a barcode) does not
+repeat across the page and is ignored.
+"""
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+
+import numpy as np
+from scipy import fft
+from scipy.ndimage import maximum_filter, uniform_filter
+
+N = 256                  # tile size
+VISIBLE = 1.2            # tones of 0..255; fainter patterns cannot be seen
+SMALL_SPOTS = 0.015      # share of the page below which only spots are dotted
+
+NONE, FAINT_TRACE, SPOTS = "none", "trace", "spots"
+SINGLE, ROSETTE, UNDERSAMPLED, SOFTENED = "single", "rosette", "undersampled", "softened"
+LINES, COARSE, STOCHASTIC, UNKNOWN = "lines", "coarse", "stochastic", "unknown"
+
+TITLES = {
+    NONE: "No moiré",
+    FAINT_TRACE: "No visible moiré",
+    SPOTS: "Dots only in small spots",
+    SINGLE: "One-ink halftone",
+    ROSETTE: "Multi-ink halftone (rosette)",
+    UNDERSAMPLED: "Halftone near the scan's resolution limit",
+    SOFTENED: "Softened halftone (resized, compressed or blurred)",
+    LINES: "Line pattern",
+    COARSE: "Coarse moiré bands",
+    STOCHASTIC: "Random-dot (stochastic) screen",
+    UNKNOWN: "Unknown pattern",
+}
+UNTOUCHED = (NONE, FAINT_TRACE, SPOTS, UNKNOWN)
+
+
+@dataclass(frozen=True)
+class Grid:
+    """One set of peaks: a dot grid, or a single direction of lines."""
+    frequency: float   # cycles per pixel
+    angle: float       # degrees
+    amplitude: float   # tones of 0..255
+    coverage: float    # share of tiles that show it
+    square: bool = True
+
+    @property
+    def points(self) -> list[tuple[float, float]]:
+        """(fx, fy) of the peaks, without their mirror images."""
+        turns = (0, 90) if self.square else (0,)
+        return [(self.frequency * np.cos(np.radians(self.angle + t)),
+                 self.frequency * np.sin(np.radians(self.angle + t))) for t in turns]
+
+
+@dataclass
+class Pattern:
+    kind: str
+    grids: list[Grid] = field(default_factory=list)   # strongest first
+    reason: str = ""
+    dpi: float | None = None
+    scale: int = 1                                    # how far the scan was reduced to see it
+    tiles: list[tuple[int, int]] = field(default_factory=list)  # (y, x) where it is clearest
+
+    @property
+    def main(self) -> Grid | None:
+        return self.grids[0] if self.grids else None
+
+    @property
+    def inks(self) -> list[Grid]:
+        return _inks(self.grids)
+
+    @property
+    def title(self) -> str:
+        return TITLES[self.kind]
+
+    def describe(self) -> str:
+        text = self.title
+        if self.main and self.kind not in (NONE, FAINT_TRACE):
+            ruling = self.main.frequency * (self.dpi or 0)
+            if 40 <= ruling <= 230:
+                text += f", {ruling:.0f} lines per inch"
+            else:
+                text += f", repeats every {1 / self.main.frequency:.1f} pixels"
+            if self.kind in (SINGLE, ROSETTE, UNDERSAMPLED, SOFTENED):
+                angles = sorted({round(g.angle) % 90 for g in self.inks})
+                text += " at " + ", ".join(f"{a}°" for a in angles)
+        return text + (f". {self.reason}" if self.reason else "")
+
+
+def workers() -> int:
+    return os.cpu_count() or 1
+
+
+def _inks(grids: list[Grid]) -> list[Grid]:
+    if not grids:
+        return []
+    main, found = grids[0], []
+    for g in grids:
+        if (g.square and abs(g.frequency / main.frequency - 1) < 0.1
+                and g.coverage > 0.3 * main.coverage and g.amplitude > 0.15 * main.amplitude
+                and all(abs((g.angle - f.angle + 45) % 90 - 45) > 6 for f in found)):
+            found.append(g)
+    return found
+
+
+# ------------------------------------------------------------ one tile
+
+_wave = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N) / N)
+_WINDOW = np.outer(_wave, _wave).astype(np.float32)
+_FY, _FX = np.meshgrid(np.arange(N) - N // 2, np.arange(N) - N // 2, indexing="ij")
+_RADIUS = np.hypot(_FY, _FX)
+_HALF = (_FY > 0) | ((_FY == 0) & (_FX > 0))
+_SEARCH = (_RADIUS > 0.05 * N) & (_RADIUS < 0.64 * N) & _HALF
+_LOW_BAND = (_RADIUS > 0.04 * N) & (_RADIUS < 0.08 * N)
+_HIGH_BAND = (_RADIUS > 0.18 * N) & (_RADIUS < 0.36 * N)
+
+
+def _read_tile(block: np.ndarray, scale: float):
+    """Peaks as rows (fx, fy, amplitude, square?) and the random-dot measures."""
+    block = block.astype(np.float32) * scale
+    block -= block.mean((0, 1))
+    rows, grain = [], (0.0, 0.0)
+    for c in range(block.shape[2]):
+        size = np.abs(fft.fftshift(fft.fft2(block[..., c] * _WINDOW)))
+        power = size * size
+        level = np.log(power + N * N * 0.02)
+        around = (uniform_filter(level, 17, mode="wrap") * 289
+                  - uniform_filter(level, 5, mode="wrap") * 25) / 264
+        height = level - around
+        top = (maximum_filter(level, 5, mode="wrap") == level) & _SEARCH & (height > 5)
+        turned = np.roll(np.rot90(maximum_filter(height, 3, mode="wrap")), 1, axis=0) > 4
+        ys, xs = np.nonzero(top)
+        if len(ys):
+            fy, fx = ys - N // 2, xs - N // 2
+            # Edges draw streaks that point at the centre; a real peak drops off that way too.
+            along = np.stack([level[np.rint(ys + fy * d / _RADIUS[ys, xs]).astype(int) % N,
+                                    np.rint(xs + fx * d / _RADIUS[ys, xs]).astype(int) % N]
+                              for d in (-7, -5, 5, 7)]).max(0)
+            here = level[ys, xs]
+            keep = here - along > 2.5
+
+            def shift(before, after):
+                bend = before - 2 * here + after
+                return np.where(bend < 0, 0.5 * (before - after) / np.minimum(bend, -1e-9), 0)
+
+            fine_y = fy + shift(level[(ys - 1) % N, xs], level[(ys + 1) % N, xs])
+            fine_x = fx + shift(level[ys, (xs - 1) % N], level[ys, (xs + 1) % N])
+            square = turned[ys, xs]
+            strong = square | (height[ys, xs] > 6)
+            keep &= strong
+            rows.append(np.stack([fine_x / N, fine_y / N, size[ys, xs] * 8 / N / N, square],
+                                 axis=1)[keep])
+        noise = float(np.sqrt(power[_RADIUS > 0.12 * N].sum() / 0.1406) / N / N)
+        blue = float(np.median(power[_HIGH_BAND]) / (np.median(power[_LOW_BAND]) + 1))
+        if noise > grain[0]:
+            grain = (noise, blue)
+    return (np.concatenate(rows) if rows else np.zeros((0, 4))), grain
+
+
+# ------------------------------------------------------------ whole scan
+
+def _starts(length: int) -> list[int]:
+    if length <= N:
+        return [0]
+    starts = list(range(0, length - N, N))
+    return starts + [length - N]
+
+
+def _group(peaks: np.ndarray, count: int, square: bool) -> list[tuple[Grid, np.ndarray]]:
+    """Collect peaks that return at the same frequency in several tiles."""
+    peaks = peaks.copy()
+    if square:  # bring all four turns of a grid to the same place
+        for _ in range(4):
+            angle = np.degrees(np.arctan2(peaks[:, 1], peaks[:, 0]))
+            turn = (angle < -3) | (angle >= 87)
+            peaks[turn, 0], peaks[turn, 1] = peaks[turn, 1].copy(), -peaks[turn, 0].copy()
+    groups, left = [], np.ones(len(peaks), bool)
+    while left.sum() > 1:
+        now = peaks[left]
+        cell = np.round(now[:, :2] * N / 1.5).astype(int)
+        _, member, votes = np.unique(cell[:, 0] * 4096 + cell[:, 1],
+                                     return_inverse=True, return_counts=True)
+        if votes.max() < 2:
+            break
+        first = now[member == votes.argmax(), :2].mean(0)
+        close = np.abs(now[:, :2] - first).max(1) < 1.5 / N
+        centre = np.median(now[close, :2], axis=0)
+        near = left & (np.abs(peaks[:, :2] - centre).max(1) < 2 / N)
+        if not near.any():
+            near = np.zeros(len(peaks), bool)
+            near[np.nonzero(left)[0][member == votes.argmax()]] = True
+        tiles = np.unique(peaks[near, 4])
+        if len(tiles) > 1:
+            groups.append((Grid(float(np.hypot(*centre)),
+                                float(np.degrees(np.arctan2(centre[1], centre[0]))),
+                                float(np.percentile(peaks[near, 2], 80)),
+                                len(tiles) / count, square), peaks[near]))
+        left &= ~near
+    groups.sort(key=lambda g: -g[0].coverage * g[0].amplitude)
+    return groups
+
+
+def reduced(image: np.ndarray, scale: int) -> np.ndarray:
+    """Average blocks of scale × scale pixels into one."""
+    if scale == 1:
+        return image
+    h, w = (n // scale for n in image.shape[:2])
+    out = np.empty((h, w, image.shape[2]), image.dtype)
+
+    def rows(top):
+        part = image[top * scale:min(top + 64, h) * scale, :w * scale]
+        out[top:top + 64] = part.reshape(-1, scale, w, scale, image.shape[2]).mean((1, 3), dtype=np.float32)
+
+    with ThreadPoolExecutor(workers()) as pool:
+        list(pool.map(rows, range(0, h, 64)))
+    return out
+
+
+def detect(image: np.ndarray, dpi: float | None = None) -> Pattern:
+    """Classify an H×W×C uint8/uint16 scan.
+
+    At very high resolution one dot is dozens of pixels wide, so a scan that shows
+    nothing is looked at again in smaller versions.
+    """
+    # Above 2400 dpi even the finest print dots span 10 pixels, so start smaller there.
+    scale = max(1, int(dpi // 2400)) if dpi and dpi >= 150 else 1
+    first = None
+    while True:
+        found = _detect(reduced(image, scale), dpi / scale if dpi else None)
+        found = replace(found, dpi=dpi, scale=scale, tiles=[(y * scale, x * scale) for y, x in found.tiles],
+                        grids=[replace(g, frequency=g.frequency / scale) for g in found.grids])
+        if found.kind not in (NONE, FAINT_TRACE, SPOTS):
+            return found
+        first = first or found
+        scale *= 2
+        if not (dpi / scale >= 300 if dpi and dpi >= 150 else max(image.shape[:2]) / scale >= 5000):
+            return first
+
+
+def _detect(image: np.ndarray, dpi: float | None) -> Pattern:
+    pad = [(0, max(0, N - s)) for s in image.shape[:2]]
+    if any(p[1] for p in pad):
+        image = np.pad(image, pad + [(0, 0)], mode="symmetric")
+    h, w = image.shape[:2]
+    places = [(y, x) for y in _starts(h) for x in _starts(w)]
+    scale = 255 / np.iinfo(image.dtype).max
+    with ThreadPoolExecutor(workers()) as pool:
+        read = list(pool.map(lambda p: _read_tile(image[p[0]:p[0] + N, p[1]:p[1] + N], scale), places))
+    count = len(places)
+    peaks = np.concatenate([np.column_stack([rows, np.full(len(rows), i)])
+                            for i, (rows, _) in enumerate(read)])
+    grain = np.array([g for _, g in read])
+
+    def result(kind, groups=(), reason=""):
+        pattern = Pattern(kind, [g for g, _ in groups], reason, dpi)
+        if groups:
+            rows = groups[0][1]
+            order = rows[np.argsort(-rows[:, 2]), 4].astype(int)
+        else:
+            order = np.argsort(-grain[:, 0])
+        pattern.tiles = [places[i] for i in dict.fromkeys(order.tolist())][:3]
+        return pattern
+
+    is_square = peaks[:, 3] > 0
+    # Very coarse repeats are often picture content, so they must cover more of the page.
+    grids = [g for g in _group(peaks[is_square], count, True)
+             if g[0].frequency > 0.09 or g[0].coverage > 0.2]
+    # JPEG blocks repeat every 8 pixels along the axes.
+    def one_way(g: Grid) -> bool:
+        fx, fy = g.points[0]
+        on_axis = min(abs(fx), abs(fy)) < 2.5 / N
+        jpeg = on_axis and abs(g.frequency * 8 - round(g.frequency * 8)) < 0.04
+        return not jpeg and g.amplitude > 1.5 and g.coverage > (0.3 if on_axis else 0.12)
+    lines = [g for g in _group(peaks[~is_square], count, False) if one_way(g[0])]
+
+    if lines and grids:
+        # A dot grid that only echoes stronger lines of the same spacing is not a print screen.
+        def strength(g: Grid) -> float:
+            return g.amplitude * g.coverage
+        grids = [g for g in grids if g[0].frequency > 0.35 or not any(
+            abs(g[0].frequency - o[0].frequency) < 2 / N and strength(o[0]) > strength(g[0]) for o in lines)]
+    also = ""
+    if grids:
+        main = grids[0][0]
+        odd = lines[0][0] if lines else None
+        if odd and odd.amplitude * odd.coverage > 1.5 * main.amplitude * main.coverage:
+            if min(main.frequency, odd.frequency) > 0.35:
+                pass  # both are print dots; folding hides one direction of the odd one
+            elif main.amplitude >= VISIBLE and main.coverage >= 0.1:
+                also = "Another repeating pattern is also there and is left alone"
+            else:
+                grids = []
+    if grids:
+        if main.amplitude < VISIBLE:
+            weak = result(FAINT_TRACE, grids, "The dots are too faint to see")
+        elif main.coverage < SMALL_SPOTS:
+            weak = result(SPOTS, grids, f"Only about {max(main.coverage * 100, 0.1):.1f}% of the page has dots, "
+                                        "such as a printed logo")
+        else:
+            ruling = main.frequency * dpi if dpi and dpi >= 150 else None
+            if main.frequency < 0.06 or (ruling and ruling < 40):
+                return result(COARSE, grids, also)
+            if main.frequency > 0.35:
+                # Folding at the limit also leaves waves that go in one direction only.
+                return result(UNDERSAMPLED if main.amplitude >= 8 else SOFTENED, grids + lines, also)
+            return result(ROSETTE if len(_inks([g for g, _ in grids])) > 1 else SINGLE, grids, also)
+    else:
+        weak = result(NONE)
+
+    if lines:
+        first = lines[0][0]
+        same = [g for g in lines if abs((g[0].angle - first.angle + 90) % 180 - 90) < 4]
+        if len(same) == len(lines):
+            return result(LINES, lines)
+        return result(UNKNOWN, lines, "It repeats, but not as a dot grid or as lines")
+    noisy = grain[:, 0] > 6
+    if np.mean(noisy & (grain[:, 1] > 3)) > 0.2:
+        return result(STOCHASTIC)
+    if np.mean(noisy & (grain[:, 1] > 1.5)) > 0.2:
+        return result(UNKNOWN, reason="There is strong fine texture that fits no known screen")
+    return weak
+'''
+
+
+# ------------------------------------------------------------ descreen.report
+PARTS['descreen.report'] = r'''"""A small file that shows a pattern well enough to write an algorithm for it."""
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from . import __version__
+from .files import Scan
+from .patterns import Pattern
+
+CROP = 512
+
+
+def default_output(source: str | Path, folder: str | Path | None = None) -> Path:
+    source = Path(source)
+    return Path(folder or source.parent) / f"{source.stem}_moire-report.zip"
+
+
+def _png(pixels: np.ndarray, mode: str = "") -> bytes:
+    if mode == "CMYK":
+        image = Image.fromarray(pixels, "CMYK").convert("RGB")
+    else:
+        image = Image.fromarray(pixels[..., 0] if pixels.shape[2] == 1 else pixels)
+    data = io.BytesIO()
+    image.save(data, "PNG")
+    return data.getvalue()
+
+
+def _spectrum(crop: np.ndarray) -> np.ndarray:
+    """Brightness is the strength of each frequency, zero in the middle."""
+    grey = crop.mean(2)
+    window = np.outer(np.hanning(grey.shape[0]), np.hanning(grey.shape[1]))
+    size = np.log1p(np.abs(np.fft.fftshift(np.fft.fft2((grey - grey.mean()) * window))))
+    low, high = np.percentile(size, (5, 99.98))
+    return (np.clip((size - low) / max(high - low, 1e-9), 0, 1) * 255).astype(np.uint8)[..., None]
+
+
+def save(path: str | Path, source: str | Path, scan: Scan, pattern: Pattern) -> None:
+    h, w = scan.pixels.shape[:2]
+    facts = {"program": __version__, "scan": Path(source).name, "size": [w, h], "dpi": scan.dpi,
+             "colour": scan.mode, "type": pattern.kind, "found": pattern.describe(),
+             "grids": [asdict(g) for g in pattern.grids[:40]], "crops": []}
+    with Image.open(source) as image:
+        facts["format"] = image.format
+        # The compression tables tell how much quality the file has lost.
+        facts["jpeg_tables"] = {k: list(v) for k, v in getattr(image, "quantization", {}).items()}
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as pack:
+        for i, (y, x) in enumerate(pattern.tiles, 1):
+            side = CROP * pattern.scale
+            y, x = (max(0, min(at - side // 4, size - side)) for at, size in ((y, h), (x, w)))
+            crop = scan.pixels[y:y + side, x:x + side]
+            facts["crops"].append({"x": x, "y": y})
+            pack.writestr(f"crop{i}.png", _png(crop, scan.mode))
+            pack.writestr(f"spectrum{i}.png", _png(_spectrum(crop)))
+        step = max(1, max(h, w) // 1000)
+        small = scan.pixels[:h // step * step, :w // step * step]
+        small = small.reshape(h // step, step, w // step, step, -1).mean((1, 3)).astype(small.dtype)
+        pack.writestr("overview.png", _png(small, scan.mode))
+        pack.writestr("report.json", json.dumps(facts, indent=1, ensure_ascii=False))
+'''
+
+
+# ------------------------------------------------------------ descreen.reverse
+PARTS['descreen.reverse'] = r'''"""Reverse print: run the printing process backwards.
+
+A digital picture becomes a print by comparing the amount of each ink with a repeating
+grid of thresholds; ink lands where the amount is higher. The scanner then blurs and
+samples those dots. Here that chain is a formula, and the picture is found whose
+simulated print and scan matches the real scan.
+
+Rule: one model with the same settings for every pixel, from first to last. There are no
+masks, no edge detection and no special areas.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from itertools import permutations
+
+import numpy as np
+from scipy import fft
+from scipy.ndimage import gaussian_filter, zoom
+
+from . import engine, grain, patterns
+from .patterns import Pattern
+
+KINDS = (patterns.SINGLE, patterns.ROSETTE, patterns.UNDERSAMPLED, patterns.SOFTENED)
+C, M, Y, K = range(4)
+# How the solid inks look in a scan, 0..1 (sRGB); fitted to each scan afterwards.
+INKS = np.array([[.05, .62, .86], [.84, .10, .45], [.97, .88, .10], [.14, .13, .13]])
+LUMA = np.array([.299, .587, .114])
+SMOOTH = 0.3       # weight of the smoothness of the picture
+BLOCK, EDGE = 448, 32
+LARGE, LARGE_NEEDS = 1088, 2.5e9   # a graphics card is fastest with large pieces, if it has this much free memory
+SPLIT = 2          # points per pixel, each way, at which dots are drawn
+
+
+class Unavailable(RuntimeError):
+    """The mode needs PyTorch, which is not installed."""
+
+
+def _torch():
+    try:
+        import torch
+    except ImportError as error:
+        raise Unavailable("Reverse print needs PyTorch. Close the program and start it again "
+                          "with an internet connection, so that it can be installed.") from error
+    return torch
+
+
+def available() -> bool:
+    from importlib.util import find_spec
+    return find_spec("torch") is not None
+
+
+def device_name() -> str:
+    torch = _torch()
+    return torch.cuda.get_device_name(0) if torch.cuda.is_available() else "processor"
+
+
+def to_light(v):
+    return np.where(v < .04045, v / 12.92, ((np.maximum(v, 0) + .055) / 1.055) ** 2.4)
+
+
+@dataclass
+class Screen:
+    """The dot grid of one ink."""
+    ink: int
+    peaks: list[tuple[float, float]]   # two directions, cycles per pixel
+    weights: np.ndarray                # of R, G, B, for reading the dots
+
+
+# ------------------------------------------------------------ finding the grids
+
+def _separate(rgb: np.ndarray) -> np.ndarray:
+    """Rough ink amounts for a picture, 0..1."""
+    x = 1 - rgb
+    low = x.min(-1, keepdims=True)
+    k = np.minimum(np.clip(low - .3, 0, 1) * 1.1, low)
+    return np.concatenate([np.clip((x - k) / (1 - k + 1e-6), 0, 1), k], -1)
+
+
+def _samples(image: np.ndarray, size: int, count: int) -> list[tuple[int, int]]:
+    h, w = image.shape[:2]
+    side = int(np.ceil(np.sqrt(count)))
+    ys, xs = (np.unique(np.linspace(0, max(0, s - size), side).astype(int)) for s in (h, w))
+    return [(y, x) for y in ys for x in xs]
+
+
+def _spectrum(image: np.ndarray, size=512) -> tuple[np.ndarray, int]:
+    """How strong each frequency is over the page, fine enough to follow the dots from end to end."""
+    size = min(size, *image.shape[:2])
+    window = np.outer(np.hanning(size), np.hanning(size)).astype(np.float32)[..., None]
+    pad = 4 * size
+    total = 0
+    for y, x in _samples(image, size, 16):
+        part = image[y:y + size, x:x + size]
+        total = total + np.abs(fft.rfft2((part - part.mean((0, 1))) * window, s=(pad, pad), axes=(0, 1),
+                                         workers=patterns.workers())) ** 2
+    return total, pad
+
+
+def _refine(total: np.ndarray, pad: int, peaks):
+    """The exact place of each peak in the spectrum."""
+    found = []
+    reach = np.arange(-round(.004 * pad), round(.004 * pad) + 1)
+    for u, v in peaks:
+        if u < 0:
+            u, v = -u, -v
+        rows, cols = (round(v * pad) + reach) % pad, np.clip(round(u * pad) + reach, 0, pad // 2)
+        box = total[np.ix_(rows, cols)]
+        i, j = np.unravel_index(box.sum(2).argmax(), box.shape[:2])
+        found.append((cols[j] / pad, (round(v * pad) + reach[i]) / pad, np.sqrt(box[i, j])))
+    return found
+
+
+def find_screens(image: np.ndarray, pattern: Pattern) -> list[list[Screen]]:
+    """Which grid belongs to which ink, as a few candidates with the likeliest first.
+
+    Yellow lies 15 degrees from its neighbours, the others 30 degrees apart. Among those,
+    the ink is the one whose expected dots, judged from the local colour, best match the
+    dots that are really there.
+    """
+    main = pattern.main
+    grids = []
+    for g in pattern.grids:
+        if (g.square and .88 < g.frequency / main.frequency < 1.14 and g.coverage > .1 * main.coverage
+                and g.amplitude > .1 * main.amplitude
+                and all(abs((g.angle - o.angle + 45) % 90 - 45) > 6 for o in grids)):
+            grids.append(g)
+    grids = _own(grids)[:4]
+    spectrum = _spectrum(image)
+    refined = [_refine(*spectrum, g.points) for g in grids]
+    amps = np.array([np.mean([p[2] for p in r], 0) for r in refined])       # grid x RGB
+    weights = amps / (amps.sum(1, keepdims=True) + 1e-9)
+    peaks = [[(p[0], p[1]) for p in r] for r in refined]
+    if len(grids) == 1 and image.shape[2] == 1:
+        return [[Screen(K, peaks[0], np.ones(1))]]
+    orders = _assign(image, grids, peaks, weights, main.frequency)
+    return [[Screen(ink, p, w) for ink, p, w in zip(order, peaks, weights)] for order in orders]
+
+
+def _own(grids):
+    """Leave out grids that are only a mixture of stronger ones. Real inks lie at steps of 15 degrees."""
+    kept = []
+    for g in grids:
+        inks = np.array([p for o in kept for p in o.points]).reshape(-1, 2)
+        inks = np.concatenate([inks, -inks])
+        two = (inks[:, None] + inks[None]).reshape(-1, 2)
+        sums = np.concatenate([two, (two[:, None] + inks[None]).reshape(-1, 2)])
+        sums = sums - np.round(sums)
+        at = np.array(g.points[0])
+        mixed = len(sums) and np.hypot(*(sums - at).T).min() < .008
+        turn = (g.angle - grids[0].angle) % 15
+        if not mixed or min(turn, 15 - turn) < 2.5:
+            kept.append(g)
+    return kept
+
+
+def _assign(image, grids, peaks, weights, frequency) -> list[tuple[int, ...]]:
+    size = round(16 / frequency)
+    places = _samples(image, size, 900)
+    window = np.outer(np.hanning(size), np.hanning(size))
+    window /= window.sum()
+    y, x = np.mgrid[:size, :size]
+    waves = [[np.exp(-2j * np.pi * (u * x + v * y)) * window for u, v in p] for p in peaks]
+    real, colour = [], []
+    for top, left in places:
+        part = image[top:top + size, left:left + size]
+        mean = part.mean((0, 1))
+        flat = gaussian_filter(part @ LUMA, 1.2 / frequency).std() < .05
+        if flat:
+            colour.append(mean)
+            real.append([np.mean([abs((wave * ((part - mean) @ w)).sum()) for wave in both])
+                         for both, w in zip(waves, weights)])
+    if len(real) < 20:   # hardly any calm places to judge from
+        real, colour = real or [[0.0] * len(grids)], colour or [np.ones(3)]
+    real, colour = np.array(real), np.array(colour)
+    amount = _separate(np.clip(colour / max(.8, np.quantile(colour, .99)), 0, 1))
+    solid = to_light(INKS)
+    expected = np.empty((len(colour), 4, len(grids)))
+    for i in range(4):
+        others = np.ones((len(colour), 3))
+        for j in range(4):
+            if j != i:
+                others *= 1 - amount[:, j:j + 1] * (1 - solid[j])
+        contrast = others ** .45 * (1 - solid[i] ** .45)
+        bump = np.sin(np.pi * np.clip(amount[:, i], 0, 1))
+        for g, w in enumerate(weights):
+            expected[:, i, g] = bump * (contrast @ w)
+
+    coloured = min(1.0, 5 * np.abs(weights - 1 / 3).max())   # JPEG often keeps no dot colour
+    def fit(i, g):
+        a, b = expected[:, i, g], real[:, g]
+        shape = np.corrcoef(a, b)[0, 1] if a.std() > 1e-6 and b.std() > 1e-6 else 0
+        tint = -np.abs(weights[g] - (1 - INKS[i]) / (1 - INKS[i]).sum()).sum()
+        return shape + 1.5 * coloured * tint
+
+    table = np.array([[fit(i, g) for g in range(len(grids))] for i in range(4)])
+
+    def total(order):
+        score = sum(table[i, g] for g, i in enumerate(order))
+        for g, i in enumerate(order):
+            if i == Y:       # yellow stands 15 degrees off, or shows in the blue channel alone
+                beside = sum(abs((grids[g].angle - o.angle + 45) % 90 - 45) < 21
+                             for q, o in enumerate(grids) if q != g)
+                if beside < min(2, len(grids) - 2) and weights[g][2] < .5 or len(grids) == 1 and weights[g][2] < .5:
+                    score -= 3
+        return score
+    orders = sorted(permutations(range(4), len(grids)), key=total, reverse=True)
+    orders = [o for o in orders if total(o) > total(orders[0]) - 2]
+    if len(grids) > 2:              # yellow is known by its place; the other three are tried out
+        orders = [o for o in orders if set(o) == set(orders[0]) and [i == Y for i in o] == [i == Y for i in orders[0]]]
+    return orders[:6]
+
+
+# ------------------------------------------------------------ the print as a formula
+
+def _spread() -> np.ndarray:
+    """Turns the grid's wave into thresholds that ink an equal share at every level."""
+    turn = np.cos(2 * np.pi * np.arange(500) / 500)
+    wave = np.sort(((turn[:, None] + turn) / 4 + .5).ravel())
+    return (np.searchsorted(wave, np.arange(4097) / 4096) / wave.size).astype(np.float32)
+
+
+SPREAD = _spread()
+
+
+def thresholds(part: np.ndarray, screens: list[Screen], frequency: float) -> list[tuple[int, np.ndarray]]:
+    """The grid of thresholds of each ink, read from where its dots really are."""
+    h, w = part.shape[:2]
+    y, x = np.mgrid[:h, :w].astype(np.float32)
+    fine = ((np.arange(max(h, w) * SPLIT) + .5) / SPLIT - .5).astype(np.float32)
+    near, far = 4.0 / frequency, 16.0 / frequency
+    out = []
+    for screen in screens:
+        dark = 1 - part @ screen.weights.astype(np.float32)
+        dark = dark - gaussian_filter(dark, 2 / frequency)
+        wave = 0
+        for u, v in screen.peaks:
+            turn = dark * np.exp(-2j * np.pi * (u * x + v * y)).astype(np.complex64)
+            def smooth(size):
+                return gaussian_filter(turn.real, size) + 1j * gaussian_filter(turn.imag, size)
+            seen = smooth(near) + .15 * smooth(far)      # where an ink is absent, its surroundings count
+            seen = zoom(seen.real, SPLIT, order=1, grid_mode=True, mode="nearest") \
+                + 1j * zoom(seen.imag, SPLIT, order=1, grid_mode=True, mode="nearest")
+            carrier = np.exp(2j * np.pi * v * fine[:h * SPLIT])[:, None] * np.exp(2j * np.pi * u * fine[:w * SPLIT])[None]
+            wave = wave + (seen / np.maximum(np.abs(seen), 1e-9) * carrier).real
+        at = np.clip(wave / 4 + .5, 0, 1) * 4095.99
+        low = at.astype(int)
+        out.append((screen.ink, (1 - (SPREAD[low] + (at - low) * (SPREAD[low + 1] - SPREAD[low]))).astype(np.float32)))
+    return out
+
+
+class Printer:
+    """The chain from ink amounts to a scan, for PyTorch."""
+
+    def __init__(self, torch, device, frequency, inks=None, paper=None, black=None, blur=.7, sharp=.3, coarse_colour=True):
+        self.torch, self.F, self.device, self.frequency = torch, torch.nn.functional, device, frequency
+        self.coarse_colour = coarse_colour
+        self.kernels = {}
+        solid = torch.tensor(1 - to_light(INKS), dtype=torch.float32, device=device)
+        self.start = torch.logit(solid.clamp(.03, .97))
+        self.inks = self.start.clone() if inks is None else inks
+        self.paper, self.black = paper, black
+        self.lens = torch.tensor([blur, sharp], device=device)
+        self.fixed_lens = None       # plain numbers once learned: no waiting for the graphics card
+        self.luma = torch.tensor(LUMA, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+
+    def blur(self, x, size):
+        if size in self.kernels:
+            k = self.kernels[size]
+        else:
+            reach = max(1, int(3.5 * float(size.detach() if hasattr(size, "detach") else size) + .5))
+            at = self.torch.arange(-reach, reach + 1., device=self.device)
+            k = self.torch.exp(-at * at / 2 / size / size)
+            k = k / k.sum()
+            if isinstance(size, float):
+                self.kernels[size] = k
+        reach, n = len(k) // 2, x.shape[1]
+        x = self.F.pad(x, (reach,) * 4, mode="reflect")
+        x = self.F.conv2d(x, k.view(1, 1, 1, -1).expand(n, 1, 1, -1), groups=n)
+        return self.F.conv2d(x, k.view(1, 1, -1, 1).expand(n, 1, -1, 1), groups=n)
+
+    def encode(self, light):
+        return self.torch.where(light < .0031308, light * 12.92, 1.055 * light.clamp_min(1e-6) ** (1 / 2.4) - .055)
+
+    def decode(self, v):
+        return self.torch.where(v < .04045, v / 12.92, ((v.clamp_min(0) + .055) / 1.055) ** 2.4)
+
+    def colour(self, amounts, points=False):
+        """Light from paper under layers of ink. Ink on black is hardly darker than black alone."""
+        absorb = self.torch.sigmoid(self.inks)
+        light = self.torch.sigmoid(self.paper).view(1, 3, 1, 1)
+        for i in range(4):
+            light = light * (1 - amounts[i] * absorb[i].view(1, 3, 1, 1))
+        black = self.torch.sigmoid(self.black).view(1, 3, 1, 1)
+        return black + (1 - black) * light
+
+    def scan(self, c, grids, soft, shown=None):
+        """Dots with slightly soft edges that cover exactly the share c, then the scanner.
+
+        `shown` says how clearly the dots of each grid stand out: 1 for sharp dots, 0 for an even tint.
+        """
+        torch = self.torch
+        up = self.F.interpolate(c, scale_factor=SPLIT, mode="bilinear", align_corners=False).clamp(1e-4, 1 - 1e-4)
+        amounts = [up[:, i:i + 1] for i in range(4)]
+        if shown is not None:
+            shown = self.F.interpolate(torch.sigmoid(shown), up.shape[2:], mode="bilinear", align_corners=False)
+        for n, (ink, grid) in enumerate(grids):
+            u = amounts[ink] / soft
+            level = torch.log(torch.expm1(u)) - torch.log(-torch.expm1(u - 1 / soft))
+            dots = torch.sigmoid(level - grid / soft)
+            amounts[ink] = dots if shown is None else amounts[ink] + shown[:, n:n + 1] * (dots - amounts[ink])
+        spread, sharp = self.fixed_lens or (self.lens[0].clamp(.3, 2), self.lens[1].clamp(0, 3))
+        seen = self.encode(self.blur(self.F.avg_pool2d(self.colour(amounts), SPLIT), spread))
+        return seen + sharp * (seen - self.blur(seen, 1.0))
+
+
+def _roughness(x):
+    return (((x[..., 2:, :] - 2 * x[..., 1:-1, :] + x[..., :-2, :]) ** 2).mean()
+            + ((x[..., :, 2:] - 2 * x[..., :, 1:-1] + x[..., :, :-2]) ** 2).mean()
+            + 2 * ((x[..., 1:, 1:] - x[..., 1:, :-1] - x[..., :-1, 1:] + x[..., :-1, :-1]) ** 2).mean())
+
+
+def solve(printer: Printer, part, grids, steps: int, smooth: float, learn: bool = False, check=None):
+    """The ink amounts whose print and scan matches `part` (1 x 3 x H x W, 0..1)."""
+    torch, f = printer.torch, printer.frequency
+    light = printer.decode(part)
+    wide, near = printer.encode(printer.blur(light, 1.1 / f)), printer.encode(printer.blur(light, .55 / f))
+    grey = (part * printer.luma).sum(1, keepdim=True)
+    tint = printer.blur(part - grey, 1.5) if printer.coarse_colour else part - grey
+    first = torch.tensor(_separate(wide.cpu().numpy().transpose(0, 2, 3, 1)).transpose(0, 3, 1, 2),
+                         dtype=torch.float32, device=printer.device)
+    z = torch.logit(first.clamp(.03, .97)).requires_grad_()
+    groups = [{"params": [z], "lr": .12}]
+    shown = None
+    if not learn:         # some prints and scans hold faint dots, or none, in places
+        cells = [max(1, round(s * f / 4)) for s in part.shape[2:]]
+        shown = torch.full((len(part), len(grids), *cells), 5.0, device=printer.device, requires_grad=True)
+        groups.append({"params": [shown], "lr": .06})
+    if learn:
+        for p in (printer.inks, printer.paper, printer.black, printer.lens):
+            p.requires_grad_()
+        groups.append({"params": [printer.inks, printer.paper, printer.black, printer.lens], "lr": .012})
+    adam = torch.optim.Adam(groups)
+    warm, scale = steps // 4, (.25 / f) ** 2.5   # finer dots need less smoothing per pixel
+    for step in range(steps):
+        if check:
+            check(step / steps)
+        done = max(0, (step - warm) / (steps - warm))
+        adam.param_groups[0]["lr"] = .12 * (1 - .85 * done)
+        c = torch.sigmoid(z)
+        flat = printer.colour([c[:, i:i + 1] for i in range(4)])
+        loss = smooth * scale * _roughness(c) + SMOOTH_COLOUR * scale * smooth / SMOOTH * _roughness(printer.encode(flat))
+        if step < warm:
+            loss = loss + 3 * ((printer.encode(printer.blur(flat, 1.1 / f)) - wide) ** 2).mean()
+        else:
+            seen = printer.scan(c, grids, .3 * (1 - done) + .1 * done, shown)
+            seen_grey = (seen * printer.luma).sum(1, keepdim=True)
+            seen_tint = seen - seen_grey
+            if printer.coarse_colour:
+                seen_tint = printer.blur(seen_tint, 1.5)
+            loss = (loss + ((seen_grey - grey) ** 2).mean() + ((seen_tint - tint) ** 2).mean()
+                    + 3 * ((printer.encode(printer.blur(printer.decode(seen), .55 / f)) - near) ** 2).mean())
+        if learn:
+            loss = loss + .03 * ((printer.inks - printer.start) ** 2).mean()
+        else:
+            loss = loss * (grey.numel() / BLOCK ** 2)      # pieces of any size are solved equally well
+        adam.zero_grad()
+        loss.backward()
+        adam.step()
+    printer.error = float(loss.detach())
+    if learn:
+        for p in (printer.inks, printer.paper, printer.black, printer.lens):
+            p.requires_grad_(False)
+        printer.fixed_lens = float(printer.lens[0].clamp(.3, 2)), float(printer.lens[1].clamp(0, 3))
+    with torch.no_grad():
+        c = torch.sigmoid(z)
+        return printer.encode(printer.colour([c[:, i:i + 1] for i in range(4)]))
+
+
+SMOOTH_COLOUR = 1.0
+
+
+# ------------------------------------------------------------ the whole picture
+
+def _calibrate(torch, device, frequency, whole, candidates, no_dot_colour, steps, check):
+    """Which ink is which, ink colours, paper colour and scanner sharpness, once per page, from places with many dots."""
+    size = 192
+    lacking = [(0, max(0, size - s)) for s in whole.shape[:2]]
+    whole = np.pad(whole, lacking + [(0, 0)], mode="symmetric")
+    places = _samples(whole, size, 64)
+    colours = np.array([whole[y:y + size, x:x + size].mean((0, 1)) for y, x in places])
+    dots = np.array([(lambda p: (p - gaussian_filter(p, 1 / frequency)).std())(
+        whole[y:y + size, x:x + size] @ LUMA.astype(np.float32)) for y, x in places])
+    chosen = [int(dots.argmax())]
+    while len(chosen) < min(4, len(places)):         # the next one differs most in colour
+        far = np.min([np.abs(colours - colours[i]).sum(1) for i in chosen], 0)
+        chosen.append(int((far * (dots > .3 * dots.max())).argmax()))
+    paper = np.clip(to_light(np.quantile(whole[::7, ::7].reshape(-1, 3), .995, axis=0)), .5, .985)
+    paper = torch.logit(torch.tensor(paper, dtype=torch.float32, device=device))
+    black = np.clip(to_light(np.quantile(whole[::7, ::7].reshape(-1, 3), .0005, axis=0)), .0005, .05)
+    black = torch.logit(torch.tensor(black, dtype=torch.float32, device=device))
+    parts = [whole[y:y + size, x:x + size] for y, x in (places[i] for i in chosen)]
+    grids = _stack(torch, device, [thresholds(p, candidates[0], frequency) for p in parts])
+    batch = torch.tensor(np.stack(parts), dtype=torch.float32, device=device).permute(0, 3, 1, 2)
+
+    def attempt(screens, steps, start, share):
+        printer = Printer(torch, device, frequency, paper=paper.clone(), black=black.clone(),
+                          coarse_colour=no_dot_colour)
+        solve(printer, batch, [(s.ink, grid) for s, (_, grid) in zip(screens, grids)], steps, SMOOTH, learn=True,
+              check=lambda d: check(start + share * d))
+        return printer
+
+    best = candidates[0]
+    if len(candidates) > 1:         # the right inks explain the scan best
+        errors = [attempt(c, steps // 3, .7 * n / len(candidates), .7 / len(candidates)).error
+                  for n, c in enumerate(candidates)]
+        best = candidates[int(np.argmin(errors))]
+    return attempt(best, steps, .7, .3), best
+
+
+def _stack(torch, device, many):
+    return [(many[0][i][0], torch.tensor(np.stack([m[i][1] for m in many])[:, None], device=device))
+            for i in range(len(many[0]))]
+
+
+def handles(pattern: Pattern, force: bool = False) -> bool:
+    """Whether the scan has print dots to reverse."""
+    return bool(pattern.main) and (pattern.kind in KINDS or (force and pattern.kind in engine.FORCED))
+
+
+def prepare(small: np.ndarray, pattern: Pattern, steps: int, check=None, on_grids=None):
+    """Everything that is decided once for the page: the dot grids, inks, paper and scanner.
+
+    `on_grids` is told the grids and the picture as soon as they are known, before the inks are.
+    """
+    torch = _torch()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    candidates = find_screens(small, pattern)
+    whole = small.repeat(3, 2) if small.shape[2] == 1 else small
+    if small.shape[2] == 1:
+        candidates = [[replace(s, weights=np.ones(3) / 3) for s in c] for c in candidates]
+    no_dot_colour = max(np.abs(s.weights - s.weights.mean()).max() for s in candidates[0]) < .06
+    if on_grids:
+        on_grids(candidates[0], whole)
+    printer, screens = _calibrate(torch, device, pattern.main.frequency, whole, candidates, no_dot_colour, steps,
+                                  check or (lambda done: None))
+    return printer, screens, whole
+
+
+def process(image: np.ndarray, pattern: Pattern, settings: engine.Settings = engine.Settings(),
+            force: bool = False, progress=None, steps: int = 240) -> np.ndarray:
+    """Reverse the print of a complete scan. A scan without a dot grid is returned as the same object."""
+    torch = _torch()
+    roomy = torch.cuda.is_available() and torch.cuda.mem_get_info()[0] > LARGE_NEEDS
+    for size in (LARGE, BLOCK, 256) if roomy else (BLOCK, 256):     # smaller pieces if the graphics card is busy
+        try:
+            return _process(image, pattern, settings, force, progress, steps, size)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+    raise RuntimeError("The graphics card has too little free memory. Close other programs that use it and try again.")
+
+
+def _ramp(size) -> np.ndarray:
+    """How much a piece counts from edge to edge, so that neighbours blend into each other."""
+    ramp = np.clip((np.arange(size) - EDGE / 2 + .5) / EDGE, 0, 1)
+    return np.minimum(ramp, ramp[::-1]).astype(np.float32)
+
+
+def _process(image, pattern, settings, force, progress, steps, size) -> np.ndarray:
+    if not handles(pattern, force) or settings.strength <= 0:
+        return image
+    if image.shape[2] == 4:
+        raise ValueError("Reverse print works with colour (RGB) and grey scans, not with CMYK files")
+    torch = _torch()
+    tell = progress or (lambda done: None)
+    tell(0.0)
+    chosen = engine.plan(image, pattern, engine.Settings(settings.strength), force)
+    usual = engine.apply_filter(image, chosen)
+    tell(.03)
+    top = np.iinfo(image.dtype).max
+    reduce = 1                              # dots of very fine scans are drawn with fewer pixels
+    while pattern.main.frequency * reduce < .11:
+        reduce *= 2
+    small = patterns.reduced(image, reduce).astype(np.float32) / top
+    grids = Pattern(pattern.kind, [_scaled(g, reduce) for g in pattern.grids])
+    h, w = small.shape[:2]
+    rows, columns = (-(-n // (size - 2 * EDGE)) for n in (h, w))
+    down, right = -(-h // rows), -(-w // columns)           # pieces of equal size that just cover the page
+    tall, wide = down + 2 * EDGE, right + 2 * EDGE
+    places = [(y, x) for y in range(0, rows * down, down) for x in range(0, columns * right, right)]
+    share = np.outer(_ramp(tall), _ramp(wide))[..., None]
+    smooth = SMOOTH * settings.strength ** 2
+
+    pool, ready = ThreadPoolExecutor(patterns.workers()), {}
+
+    def start(n):
+        y, x = places[n]
+        ready[n] = pool.submit(thresholds, full[y:y + tall, x:x + wide], *found)
+
+    def on_grids(screens, whole):            # the processor draws the grids while the inks are being found
+        nonlocal full, found
+        full = np.pad(whole, ((EDGE, EDGE + rows), (EDGE, EDGE + columns), (0, 0)), mode="symmetric")
+        found = screens, grids.main.frequency
+        for n in range(min(patterns.workers(), len(places))):
+            start(n)
+
+    full = found = None
+    try:
+        printer, screens, _ = prepare(small, grids, steps, lambda d: tell(.05 + .1 * d), on_grids)
+        out = np.zeros_like(full)
+        weight = np.zeros(full.shape[:2] + (1,), np.float32)
+        for n, (y, x) in enumerate(places):
+            waves = [(s.ink, grid) for s, (_, grid) in zip(screens, ready.pop(n).result())]
+            if n + patterns.workers() < len(places):
+                start(n + patterns.workers())
+            part = torch.tensor(full[y:y + tall, x:x + wide], device=printer.device).permute(2, 0, 1)[None]
+            got = solve(printer, part, _stack(torch, printer.device, [waves]), steps, smooth,
+                        check=lambda d: tell(.15 + .82 * (n + d) / len(places)))
+            out[y:y + tall, x:x + wide] += got[0].permute(1, 2, 0).cpu().numpy() * share
+            weight[y:y + tall, x:x + wide] += share
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    out = (out / np.maximum(weight, 1e-6))[EDGE:EDGE + h, EDGE:EDGE + w]
+    if small.shape[2] == 1:
+        out = out.mean(2, keepdims=True)
+    if reduce > 1:
+        out = np.stack([_enlarge(out[..., c], image.shape[:2]) for c in range(out.shape[2])], -1)
+    out = _same_colours(out, usual.astype(np.float32) / top, 1.5 / pattern.main.frequency)
+    out = np.clip(out * top + .5, 0, top).astype(image.dtype)
+    # Where print and model differ a little, a trace of the dots is left. It is known where the
+    # dots are, so the trace is measured over the page and taken out everywhere in one go.
+    out = engine.apply_filter(out, engine.leftovers(out, image, pattern, chosen), scan=image)
+    out = _without_grain(out, pattern, settings.strength)
+    if settings.sharpen:
+        out = engine.apply_filter(out, engine.Filter(sharpen=settings.sharpen))
+    tell(1.0)
+    return out
+
+
+def _without_grain(picture, pattern, strength):
+    top = np.float32(np.iinfo(picture.dtype).max)
+    share = LUMA.astype(np.float32) if picture.shape[2] == 3 else np.ones(1, np.float32)
+    grey = picture.astype(np.float32) @ share / top
+    change = (grain.remove(grey, pattern.main.frequency, strength ** 2) - grey) * top
+    return np.clip(picture + change[..., None] + .5, 0, top).astype(picture.dtype)
+
+
+def _scaled(grid, by):
+    return replace(grid, frequency=grid.frequency * by)
+
+
+def _enlarge(plane, shape):
+    from PIL import Image
+    return np.asarray(Image.fromarray(plane).resize(shape[::-1], Image.BICUBIC))
+
+
+def _same_colours(picture, usual, size):
+    """Hold the colours to those of the usual descreen, with one wide blur over the whole picture."""
+    return np.stack([picture[..., c] + gaussian_filter(usual[..., c] - picture[..., c], size)
+                     for c in range(picture.shape[2])], -1)
+'''
+
+
+class Parts(MetaPathFinder, InspectLoader):
+    """Lets Python import the parts from this file."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name in PARTS:
+            return importlib.util.spec_from_loader(name, self, origin=str(HERE), is_package=name == "descreen")
+
+    def is_package(self, name):
+        return name == "descreen"
+
+    def get_source(self, name):
+        return PARTS[name]
+
+
+def python(windowed=False) -> Path:
+    if WINDOWS:
+        return HOME / "Scripts" / ("pythonw.exe" if windowed else "python.exe")
+    return HOME / "bin" / "python"
+
+
+def read(name) -> str:
+    try:
+        return (HOME / name).read_text()
+    except OSError:
+        return ""
+
+
+def ready() -> bool:
+    return python().exists() and read("installed.txt").split() == REQUIREMENTS and bool(read("torch.txt"))
+
+
+def tell(message):
+    if WINDOWS:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, message, "Scan Moiré Removal", 0x30)
+    else:
+        print(message, file=sys.stderr)
+
+
+def install() -> bool:
+    """Runs in a window of its own that shows the progress. False if the program cannot start."""
+    pip = [str(python()), "-m", "pip", "install"]
+    try:
+        if read("installed.txt").split() != REQUIREMENTS or not python().exists():
+            print("Installing what the program needs. This takes a few minutes.", flush=True)
+            if not python().exists():
+                subprocess.run([sys.executable, "-m", "venv", str(HOME)], check=True)
+            subprocess.run([*pip, *REQUIREMENTS], check=True)
+            (HOME / "installed.txt").write_text("\n".join(REQUIREMENTS) + "\n")
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"\nInstallation failed: {error}\nCheck the internet connection and start the program again.")
+        return False
+    if not read("torch.txt"):
+        from shutil import which
+        kind = "cu132" if which("nvidia-smi") else "cpu"
+        print("Installing PyTorch for the Reverse print mode. This is a large download, only once.", flush=True)
+        if subprocess.run([*pip, "torch", "--index-url", f"https://download.pytorch.org/whl/{kind}"]).returncode:
+            print("\nPyTorch could not be installed. The Filter mode works without it; Reverse print will not.")
+            input("Press Enter to start the program. ")
+        else:
+            (HOME / "torch.txt").write_text(kind + "\n")
+    return True
+
+
+def start(arguments) -> int:
+    """The program itself, inside its own Python."""
+    sys.meta_path.insert(0, Parts())
+    if arguments[:1] == ["--window"] or not arguments:
+        from descreen.app import run
+        return run(arguments[1:])
+    from descreen.cli import main
+    return main(arguments)
+
+
+def open_window(arguments):
+    subprocess.Popen([str(python(windowed=True)), str(HERE), "--window", *arguments])
+
+
+def launch(arguments) -> int:
+    """Hand over to the program's own Python, after installing it if needed."""
+    if sys.version_info < (3, 11):
+        tell("Python 3.11 or newer is needed. Get it from https://www.python.org/downloads/")
+        return 1
+    if arguments[:1] == ["--install"]:
+        arguments = arguments[1:]
+        if not install():
+            input("Press Enter to close. ")
+            return 1
+        open_window(arguments)
+        return 0
+    if sys.stdout is not None and arguments:         # a command line waits for the result
+        if not ready() and not install():
+            return 1
+        return subprocess.call([str(python()), str(HERE), *arguments])
+    if ready():
+        open_window(arguments)          # with the scans and folders that were dropped on this file, if any
+        return 0
+    console = Path(sys.executable).with_name("python.exe") if WINDOWS else sys.executable
+    subprocess.Popen([str(console), str(HERE), "--install", *arguments],
+                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    return 0
+
+
+if __name__ == "__main__":
+    inside = HOME.exists() and Path(sys.prefix).resolve() == HOME.resolve()
+    sys.exit((start if inside else launch)(sys.argv[1:]))

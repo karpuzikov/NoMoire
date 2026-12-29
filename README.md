@@ -1,0 +1,41 @@
+# Scan Moiré Removal
+
+Finds out which moiré pattern a scan has, then applies the descreen made for that pattern to the whole picture.
+
+1. **Detect.** The page is searched for repeating patterns that return across it.
+2. **Classify.** The pattern gets one of the types below.
+3. **Descreen.** That type's algorithm builds one fixed filter, which is applied from the first pixel to the last, exactly the same at every pixel: no masks, protected areas or steps that adapt to what is pictured. Where the dots of two or three inks overlap they make a coarser pattern, strongest in dark places. It is calculated from the ink dots with one formula for the whole page and subtracted first. Differences in colour are cut at a lower frequency than brightness, which removes coloured grain and keeps edges sharp.
+
+**Two modes.** *Filter* works as described in step 3 and takes seconds, on the graphics card if there is a suitable NVIDIA one, otherwise on all processor cores. *Reverse print* runs the printing process backwards: it finds each ink's dot grid, then looks for the picture whose simulated print and scan matches yours. One model with the same settings covers the whole picture, but the result at a pixel depends on the dots around it, so it is not one fixed filter. Overall colours are held to those of the filter, and any trace of the dots that is left is calculated and subtracted in the same way. Last, the grain that uneven dots leave is measured in the plain places of the page and lowered with one table for the whole page; a little under half stays, so that the picture looks natural. Fine paper-like texture that looks the same as grain is lowered with it. Patterns without print dots, such as scanner stripes, always get the filter.
+
+| Type | How it is recognised | What is applied |
+|---|---|---|
+| One-ink halftone | one square dot grid | smooth cosine cut ending just below the dot frequency; coarser detail stays |
+| Multi-ink halftone (rosette) | several dot grids at different angles | the same cut, plus narrow filters where inks mix, at yellow dots coarser than the rest, and where dots jump at scanner seams |
+| Halftone near the resolution limit | dots under 2.9 pixels, strong; folded colour bands | the same; the bands are found in the averaged page spectrum |
+| Softened halftone | dots under 2.9 pixels, faint after resizing or compression | the same, at the softened dots' own frequency |
+| Line pattern | lines in one direction, such as scanner stripes | narrow filters at the lines' own frequency |
+| Coarse moiré bands | square pattern wider than a print dot | narrow filters at the bands |
+| Random-dot (stochastic) screen | fine texture without a grid | smooth cut of all fine texture |
+
+**Not processed, no file written:** scans with no moiré, with dots too faint to see, with dots only in small spots such as a logo (tick "Clean it anyway" to clean those), and with an unknown pattern.
+
+**Unknown pattern:** the program says so and offers "Save pattern report…". Folder and command-line runs save `NAME_moire-report.zip` by themselves. Send that file to Claude to have the pattern added. It holds sample crops, their spectra, a small overview and the measurements.
+
+**Start:** double-click `Scan Moire Removal.pyw`; the whole program is in that one file. Needs Python 3.11 or newer. The first start installs the rest in a `.venv` folder beside it, including PyTorch (a large download) for Reverse print. If you move the file, move `.venv` with it or it is installed again.
+
+**Window:** select or drop scans, choose Filter (the default), Reverse print or both, and press "Remove moiré". With one scan, you choose above the picture what is on each side of the line: the original or either result. The line goes where you click. Drag with the right button to move the picture.
+
+**Drag and drop:** one scan, several scans, one folder, several folders, or a mix of them, on the window or on the program file. One scan opens for comparing; more are cleaned and saved one after the other. Only the scans directly in a folder are used, not those in its subfolders. With "Process dropped files at once" ticked, everything you drop is cleaned and saved without another click.
+
+**Where results go:** into a `clean` subfolder beside each scan, into the same folder as the scan, or into one folder that you pick. If scans from different folders have the same name, a picked folder gets a subfolder for each, so that none replaces another. The choice and the check mark are remembered.
+
+**File names:** `_clean_filter` is added for the Filter mode and `_clean_reverse` for Reverse print.
+
+**Command line:** `python "Scan Moire Removal.pyw" scan.jpg` or `python "Scan Moire Removal.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
+
+**Tests:** `pip install pytest`, then `python -m pytest`. **Build the one file:** `python build.py`.
+
+**Adding a type:** recognise it in `descreen/patterns.py`, add its algorithm to `ALGORITHMS` in `descreen/engine.py`, and add an example to the tests.
+
+Limits: scan at 600 dpi when you can. Scans above 600 dpi are also searched in reduced copies, so large dots are found; the descreen always runs on the full-size scan. 48-bit colour files are read as 24-bit. The filter runs on the processor when there is no NVIDIA card or its memory is full. Reverse print uses an NVIDIA graphics card if there is one; without it a page can take half an hour. It works on colour and grey scans, not on CMYK files.

@@ -1,0 +1,13 @@
+__pycache__/
+.pytest_cache/
+.venv/
+# scans and results stay out of the repository
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+*.bmp
+*.webp
+*_moire-report.zip
+clean/
