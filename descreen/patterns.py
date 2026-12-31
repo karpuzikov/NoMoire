@@ -205,6 +205,22 @@ def _group(peaks: np.ndarray, count: int, square: bool) -> list[tuple[Grid, np.n
     return groups
 
 
+def _dots_first(grids: list) -> list:
+    """Overlapping inks make a pattern at about half the dot frequency, and it can be stronger than the dots.
+    Unlike dots, it comes at one angle only, while at least two finer grids lie at other angles; those are
+    then the dots and go first."""
+    found = [g for g, _ in grids]
+    main = found[0]
+    if len(_inks(found)) > 1:
+        return grids
+    finer = [g for g in found[1:] if 1.9 < g.frequency / main.frequency < 2.1 and g.frequency < 0.35
+             and g.coverage > 0.3 * main.coverage and g.amplitude > 0.25 * main.amplitude]
+    turned = [abs((g.angle - main.angle + 45) % 90 - 45) for g in finer]
+    if len(_inks(finer)) < 2 or min(turned) < 3:         # an overtone of real dots lies at their own angle
+        return grids
+    return sorted(grids, key=lambda g: g[0] not in finer)
+
+
 def reduced(image: np.ndarray, scale: int) -> np.ndarray:
     """Average blocks of scale × scale pixels into one."""
     if scale == 1:
@@ -270,6 +286,11 @@ def _detect(image: np.ndarray, dpi: float | None) -> Pattern:
     # Very coarse repeats are often picture content, so they must cover more of the page.
     grids = [g for g in _group(peaks[is_square], count, True)
              if g[0].frequency > 0.09 or g[0].coverage > 0.2]
+    overlap = 0.0
+    if grids:
+        before, grids = grids[0][0], _dots_first(grids)
+        if grids[0][0] != before:
+            overlap = before.amplitude
     # JPEG blocks repeat every 8 pixels along the axes.
     def one_way(g: Grid) -> bool:
         fx, fy = g.points[0]
@@ -296,7 +317,7 @@ def _detect(image: np.ndarray, dpi: float | None) -> Pattern:
             else:
                 grids = []
     if grids:
-        if main.amplitude < VISIBLE:
+        if max(main.amplitude, overlap) < VISIBLE:         # overlapping inks can show more than the dots
             weak = result(FAINT_TRACE, grids, "The dots are too faint to see")
         elif main.coverage < SMALL_SPOTS:
             weak = result(SPOTS, grids, f"Only about {max(main.coverage * 100, 0.1):.1f}% of the page has dots, "

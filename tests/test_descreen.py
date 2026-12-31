@@ -83,6 +83,17 @@ def test_every_algorithm_is_covered_by_an_example():
     assert not set(engine.ALGORITHMS) & set(patterns.UNTOUCHED)
 
 
+def test_overlapping_inks_are_not_taken_for_the_dots():
+    """Frequencies, angles, strengths and shares as measured on real scans."""
+    def first(*rows):
+        return patterns._dots_first([(patterns.Grid(*row), None) for row in rows])[0][0].frequency
+    assert first((.1303, 6.9, 3.5, .40), (.2587, 59.7, 1.8, .19), (.2583, 29.7, 1.8, .18)) == .2587
+    assert first((.0933, 17.7, 1.7, .27), (.1859, 12.5, .5, .33), (.1862, 72.5, .5, .30)) == .1859
+    # real dots with their overtones stay first, with several inks and with one
+    assert first(*[(.125, a, 5, .8) for a in (15, 45, 75)], *[(.25, a, 1.5, .6) for a in (15, 45, 75)]) == .125
+    assert first((.125, 45, 5, .8), (.25, 45, 1.5, .6), (.177, 0, 2, .6)) == .125
+
+
 def test_very_high_resolution_dots_are_found():
     image = waves(*grid(0.039, 45, 20), *grid(0.039, 75, 12), size=(2600, 2600))
     pattern = patterns.detect(image, 4800)
