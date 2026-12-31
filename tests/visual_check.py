@@ -24,7 +24,7 @@ from PIL import Image
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QShortcut
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QApplication, QLabel, QScrollArea, QSlider
+from PySide6.QtWidgets import QAbstractButton, QApplication, QLabel, QMenu, QScrollArea, QSlider
 
 from descreen import app as gui
 from made_up import picture, printed
@@ -107,6 +107,7 @@ def main(folder: Path):
     window.run_button.click()
     wait(lambda: window.table.topLevelItem(2).text(1).endswith("…"))
     window.grab().save(str(folder / "6-list-running.png"))
+    assert window.status.height() <= 60, "empty space around the progress text"
     QTest.keyClick(window, Qt.Key_Escape)
     if window.job:                              # without a screen the window is never active for shortcuts
         window.findChild(QShortcut).activated.emit()
@@ -117,9 +118,11 @@ def main(folder: Path):
     shoot("8-list-done")
     window.save_all_button.click()
     shoot("8b-list-saved")
-    for n in range(6):                          # the widest row: both results and their folder
-        window.show_results(n, [work / "a_clean_filter.png", work / "a_clean_reverse.png"])
-    shoot("8c-list-both")
+    window.show_menu(window.table.visualItemRect(window.table.topLevelItem(3)).center())
+    app.processEvents()
+    menu = window.findChildren(QMenu)[-1]
+    menu.grab().save(str(folder / "8c-list-menu.png"))
+    menu.close()
     window.picked = work
     window.place.choose("picked")
     window.show_state()

@@ -10,11 +10,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame,
-                               QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-                               QScrollArea, QSlider, QStackedWidget, QToolTip, QTreeWidget, QTreeWidgetItem,
+                               QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar,
+                               QPushButton, QScrollArea, QSlider, QStackedWidget, QToolTip, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import __version__, card, engine, files, patterns, places, report, reverse
@@ -22,7 +22,6 @@ from . import __version__, card, engine, files, patterns, places, report, revers
 FILTER = "Scans (" + " ".join("*" + e for e in files.EXTENSIONS) + ")"
 NAMES = {"original": "Original", "filter": "Filter", "reverse": "Reverse print"}
 METHODS = {"filter": ("filter",), "reverse": ("reverse",), "both": ("filter", "reverse")}
-OPEN = 3                            # the column of the list with the buttons that open results
 DARK, PANEL, RAISED, TEXT, ACCENT = "#0f172a", "#1e293b", "#334155", "#cbd5e1", "#4f46e5"
 STYLE = f"""
 QMainWindow, QScrollArea, #panel {{ background: {PANEL}; border: none; }}
@@ -43,7 +42,6 @@ QPushButton:disabled {{ color: #64748b; background: #273449; }}
 #run:pressed {{ background: #312e81; }}
 #run:focus {{ border-color: white; }}
 #run:disabled {{ background: #312e81; color: #8b8fc7; }}
-#row {{ min-height: 24px; border-radius: 14px; padding: 0 10px; }}
 #icon {{ min-height: 24px; max-height: 24px; min-width: 24px; max-width: 24px; padding: 0; border-radius: 14px; }}
 QCheckBox {{ spacing: 8px; padding: 2px; border: 2px solid transparent; border-radius: 6px; }}
 QCheckBox:focus {{ border-color: #818cf8; }}
@@ -59,7 +57,7 @@ QSlider::handle:horizontal {{ width: 18px; margin: -5px 0; border-radius: 9px; b
 QSlider::handle:horizontal:focus {{ background: white; border: 3px solid #818cf8; }}
 QTreeWidget {{ background: {DARK}; alternate-background-color: #131d33; border: none; font-size: 13px; }}
 QTreeWidget:focus {{ border: 2px solid #818cf8; }}
-QTreeWidget::item {{ padding: 0 8px; }}
+QTreeWidget::item {{ padding: 6px 8px; }}
 QTreeWidget::item:selected {{ background: {RAISED}; color: white; }}
 QHeaderView::section {{ background: {DARK}; color: #94a3b8; border: none; padding: 10px 8px; }}
 QProgressBar {{ height: 8px; border: none; border-radius: 4px; background: {DARK}; }}
@@ -67,6 +65,9 @@ QProgressBar::chunk {{ border-radius: 4px; background: #6366f1; }}
 QScrollBar:vertical {{ width: 8px; background: transparent; }}
 QScrollBar::handle:vertical {{ background: {RAISED}; border-radius: 4px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QMenu {{ background: {PANEL}; border: 1px solid {RAISED}; padding: 4px; }}
+QMenu::item {{ padding: 6px 16px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {RAISED}; color: white; }}
 QMessageBox {{ background: {PANEL}; }}
 """
 
@@ -529,19 +530,15 @@ def folder_button(name: str, clicked) -> QPushButton:
 class PathText(QWidget):
     """The only way a file or folder is named in the window: the button before it opens its place."""
 
-    def __init__(self, parent=None, button: str = ""):
+    def __init__(self, parent=None):
         super().__init__(parent)
         self.path: Path | None = None
         self.text = label()
         self.button = folder_button("Show in folder", lambda: places.reveal(self.path))
-        if button:                              # with its name on it, above the text
-            self.button.setObjectName("")
-            self.button.setText(button)
-            self.button.setAccessibleName(button)
-        row = QVBoxLayout(self) if button else QHBoxLayout(self)
+        row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        row.addWidget(self.button, 0, Qt.AlignTop | Qt.AlignLeft)
+        row.addWidget(self.button, 0, Qt.AlignTop)
         row.addWidget(self.text, 1)
 
     def show_text(self, text: str, path: Path | None = None):
@@ -576,14 +573,13 @@ class Window(QMainWindow):
         self.table.setRootIsDecorated(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.table.setHeaderLabels(["Scan", "State", "Folder", "Open result"])
-        self.table.header().setStretchLastSection(False)
+        self.table.setHeaderLabels(["Scan", "State", "Folder"])
+        self.table.header().setStretchLastSection(True)
         self.table.header().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.header().setSectionResizeMode(OPEN, QHeaderView.Fixed)
-        self.table.setColumnWidth(OPEN, 250)
-        self.table.itemActivated.connect(        # double-click or Enter
-            lambda item, _: self.open_results(self.made.get(self.table.indexOfTopLevelItem(item), ())))
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.table.itemActivated.connect(self.open_row)         # double-click or Enter
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_menu)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.view)
         self.stack.addWidget(self.table)
@@ -675,7 +671,7 @@ class Window(QMainWindow):
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
-        self.status = PathText(button="Open folder")
+        self.status = PathText()
         self.status.show_text("")
         self.logs_button = folder_button("Open the logs folder", lambda: places.reveal(places.logs()))
         self.log_button = QPushButton("Open log")
@@ -844,7 +840,7 @@ class Window(QMainWindow):
                     shutil.copyfile(path, folders[i] / path.name)
                 where.add(folders[i])
                 del self.unsaved[i]
-                self.show_results(i, [folders[i] / path.name for path in made])
+                self.made[i] = [folders[i] / path.name for path in made]
             except OSError as error:
                 failed.append(f"{self.batch[i].name}: {places.reason(error)}")
         if self.place.value() == "picked":
@@ -919,10 +915,8 @@ class Window(QMainWindow):
             return
         self.batch, self.made = scans, {}
         self.table.clear()
-        rows = [QTreeWidgetItem([path.name, "Waiting", path.absolute().parent.name]) for path in scans]
-        for row in rows:
-            row.setSizeHint(OPEN, QSize(0, 34))     # room for the buttons, so that no row grows when they come
-        self.table.addTopLevelItems(rows)
+        self.table.addTopLevelItems([QTreeWidgetItem([path.name, "Waiting", path.absolute().parent.name])
+                                     for path in scans])
         self.table.setColumnHidden(2, len({path.absolute().parent for path in scans}) == 1)
         self.say(f"{other} other files are left out" if other else "")
         self.show_state()
@@ -933,15 +927,13 @@ class Window(QMainWindow):
 
     def run_or_stop(self):
         if self.job is not None:
-            made, unsaved = self.job.made, self.job.unsaved
+            self.unsaved = dict(self.job.made) if self.job.unsaved else {}
             self.stop()
-            self.unsaved = made if unsaved else {}
             self.at_once = False
             for i in range(self.table.topLevelItemCount() if self.batch else 0):
                 state = self.table.topLevelItem(i).text(1)
                 if state == "Waiting" or state.endswith("…"):
                     self.set_state(i, "– Stopped")
-                self.show_results(i, made.get(i, []), saved=not unsaved)
             self.say("Stopped")
             self.show_state()
         elif self.batch:
@@ -956,9 +948,9 @@ class Window(QMainWindow):
                 folders = [self.session / str(i) for i in range(len(self.batch))]
             for i in range(len(self.batch)):
                 self.set_state(i, "Waiting")
-                self.show_results(i, [])
             self.start(Job(self, self.settings(), METHODS[self.method.value()], batch=list(zip(self.batch, folders)),
                            unsaved=not save))
+            self.made = self.job.made
         else:
             if self.save_now.isChecked() and not self.ready_to_save():
                 return
@@ -984,43 +976,31 @@ class Window(QMainWindow):
         item.setToolTip(1, state)               # long reasons are cut off in the column
         if state.endswith("…"):
             self.table.scrollToItem(item)
-        elif self.job and i in self.job.made:
-            self.show_results(i, self.job.made[i], saved=not self.job.unsaved)
 
-    def show_results(self, i: int, made: list[Path], saved: bool = True):
-        """One button in the row for each finished file, after the button for their folder once they are saved."""
-        item = self.table.topLevelItem(i)
-        if self.table.itemWidget(item, OPEN):
-            self.table.itemWidget(item, OPEN).hide()        # it is deleted a moment later
-        self.table.removeItemWidget(item, OPEN)
-        self.made[i] = list(made)
-        if not made:
-            return
-        buttons = QWidget()
-        row = QHBoxLayout(buttons)
-        row.setContentsMargins(4, 0, 4, 0)
-        row.setSpacing(6)
-        if saved:
-            row.addWidget(folder_button("Show in folder", lambda: places.reveal(made[0])))
-        for path in made:
-            method = next((m for m, end in files.SUFFIXES.items() if path.stem.endswith(end)), None)
-            button = QPushButton(NAMES.get(method, "Report"))
-            button.setObjectName("row")
-            button.setToolTip(f"Open {path.name}")
-            button.setAccessibleName(f"Open {path.name}")
-            button.clicked.connect(lambda _=False, path=path: self.open_results([path]))
-            row.addWidget(button)
-        row.addStretch()
-        self.table.setItemWidget(item, OPEN, buttons)
-
-    def open_results(self, paths):
-        for path in paths:
+    def open_row(self, item):
+        """Opens the results of a scan, or the scan itself as long as there are none."""
+        i = self.table.indexOfTopLevelItem(item)
+        for path in [p for p in self.made.get(i, ()) if p.suffix != ".zip"] or [self.batch[i]]:
             try:
                 if not path.exists():
                     raise FileNotFoundError(2, "it is no longer there")
                 places.open_file(path)
             except OSError as error:
                 self.show_error(f"{path.name} was not opened: {places.reason(error)}")
+
+    def show_menu(self, at):
+        item = self.table.itemAt(at)
+        if item:
+            menu = QMenu(self)
+            menu.setAttribute(Qt.WA_DeleteOnClose)
+            menu.addAction("Open Containing Folder", lambda: self.reveal_row(item))
+            menu.popup(self.table.viewport().mapToGlobal(at))
+
+    def reveal_row(self, item):
+        """Shows the saved result in its folder, or the scan if nothing of it is saved."""
+        i = self.table.indexOfTopLevelItem(item)
+        saved = [p for p in self.made.get(i, ()) if not (self.session and p.is_relative_to(self.session))]
+        places.reveal((saved or [self.batch[i]])[0])
 
     def start(self, job: Job):
         self.stop()
@@ -1089,7 +1069,7 @@ class Window(QMainWindow):
         folders = set(folder for _, folder in self.job.batch)
         if self.place.value() == "picked":
             folders = {self.picked}
-        self.unsaved = self.job.made if self.job.unsaved else {}
+        self.unsaved = dict(self.job.made) if self.job.unsaved else {}
         where = folders.pop() if saved + unknown and len(folders) == 1 and not self.job.unsaved else None
         parts = [f"{number} {text}" for number, text in (
             (saved, "cleaned"), (skipped, "without a pattern to remove"), (unknown, "with an unknown pattern"),

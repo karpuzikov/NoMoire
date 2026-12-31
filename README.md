@@ -1,8 +1,8 @@
 # Scan Moiré Removal
 
-**Version: 0.18.1 - Under construction ⚠️**
+**Version: 0.18.2 - Under construction ⚠️**
 
-Download [Scan Moire Removal v0.18.01.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.18.01.pyw) and double-click it. Windows, Python 3.11 or newer.
+Download [Scan Moire Removal v0.18.02.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.18.02.pyw) and double-click it. Windows, Python 3.11 or newer.
 
 Finds out which moiré pattern a scan has, then applies the descreen made for that pattern to the whole picture.
 
@@ -30,7 +30,7 @@ Finds out which moiré pattern a scan has, then applies the descreen made for th
 
 **Start:** the whole program is in that one file, which can be anywhere. The first start installs what it needs, including PyTorch (a large download) for Reverse print. Everything of its own is in `Documents/Karpuzikov Tools/Scan Moire Removal`: packages in `dependencies`, one log for each run in `logs`, and `settings.ini`.
 
-**Window:** select or drop scans, choose Filter (the default), Reverse print or both, and press "Remove moiré". With one scan, you choose above the picture what is on each side of the line: the original or either result. The line goes where you click. Drag with the right button to move the picture, turn the wheel to zoom, double-click for 100%. Keys: arrows move the line, Shift and arrows the picture, `+` and `-` zoom, `0` fits, `1` is 100%, Esc stops. With several scans, a list shows the state of each. Its buttons open every finished result and, once saved, its folder; double-click or Enter opens all results of a scan. The folder button before a file or folder opens its place, and “Open log” opens the log of the last run.
+**Window:** select or drop scans, choose Filter (the default), Reverse print or both, and press "Remove moiré". With one scan, you choose above the picture what is on each side of the line: the original or either result. The line goes where you click. Drag with the right button to move the picture, turn the wheel to zoom, double-click for 100%. Keys: arrows move the line, Shift and arrows the picture, `+` and `-` zoom, `0` fits, `1` is 100%, Esc stops. With several scans, a list shows the state of each. Double-click opens the result (both, if both modes ran), or the scan while there is none; right-click has “Open Containing Folder”. The folder button before a file or folder opens its place, and “Open log” opens the log of the last run.
 
 **Drag and drop:** one scan, several scans, one folder, several folders, or a mix of them, on the window or on the program file. One scan opens for comparing; more are cleaned one after the other. Only the scans directly in a folder are used, not those in its subfolders. With "Process dropped files at once" ticked, everything you drop is cleaned without pressing "Remove moiré".
 
@@ -38,7 +38,7 @@ Finds out which moiré pattern a scan has, then applies the descreen made for th
 
 **File names:** `_clean_filter` is added for the Filter mode and `_clean_reverse` for Reverse print.
 
-**Command line:** `python "Scan Moire Removal v0.18.01.pyw" scan.jpg` or `python "Scan Moire Removal v0.18.01.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
+**Command line:** `python "Scan Moire Removal v0.18.02.pyw" scan.jpg` or `python "Scan Moire Removal v0.18.02.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
 
 **Tests:** `pip install pytest`, then `python -m pytest`. `python tests/visual_check.py FOLDER` takes and checks screenshots of every state of the window. **Build the one file:** `python build.py`.
 
