@@ -1,6 +1,6 @@
 # UI/UX acceptance
 
-**Scan Moiré Removal 0.17.1 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
+**Scan Moiré Removal 0.17.2 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
 
 ## Control contract
 

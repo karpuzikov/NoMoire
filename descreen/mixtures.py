@@ -55,8 +55,9 @@ class Mixtures:
 def find(pattern, dots: float, single: bool = False) -> Mixtures | None:
     """All mixtures of two or three dot waves that are coarser than the dots; `single` adds the dots themselves."""
     main = pattern.main
+    # Yellow is so light that few places show its dots, but the wave that it makes with the others is seen.
     grids = [g for g in pattern.grids if g.square and 0.9 < g.frequency / dots < 1.15
-             and g.coverage > 0.1 * main.coverage and g.amplitude > 0.1 * main.amplitude]
+             and g.coverage > 0.03 * main.coverage and g.amplitude > 0.1 * main.amplitude]
     own = []             # the same grid can be listed twice with slightly different numbers
     for g in sorted(grids, key=lambda g: -g.amplitude * g.coverage):
         if all(abs((g.angle - o.angle + 45) % 90 - 45) > 5 for o in own):

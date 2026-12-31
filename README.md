@@ -1,8 +1,8 @@
 # Scan Moiré Removal
 
-**Version: 0.17.1 - Under construction ⚠️**
+**Version: 0.17.2 - Under construction ⚠️**
 
-Download [Scan Moire Removal v0.17.01.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.17.01.pyw) and double-click it. Windows, Python 3.11 or newer.
+Download [Scan Moire Removal v0.17.02.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.17.02.pyw) and double-click it. Windows, Python 3.11 or newer.
 
 Finds out which moiré pattern a scan has, then applies the descreen made for that pattern to the whole picture.
 
@@ -36,7 +36,7 @@ Finds out which moiré pattern a scan has, then applies the descreen made for th
 
 **File names:** `_clean_filter` is added for the Filter mode and `_clean_reverse` for Reverse print.
 
-**Command line:** `python "Scan Moire Removal v0.17.01.pyw" scan.jpg` or `python "Scan Moire Removal v0.17.01.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
+**Command line:** `python "Scan Moire Removal v0.17.02.pyw" scan.jpg` or `python "Scan Moire Removal v0.17.02.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
 
 **Tests:** `pip install pytest`, then `python -m pytest`. `python tests/visual_check.py FOLDER` takes and checks screenshots of every state of the window. **Build the one file:** `python build.py`.
 

@@ -563,3 +563,7 @@ def test_cuts_draw_no_lines_beside_slanted_letters():
     assert not kept or kept[0].depth <= 0.2
     kept, _ = engine._worth(page(letters + wave), cut, 0.003, None)
     assert kept and kept[0].depth >= 0.7
+    half = page(letters + wave * (x > 700))        # a pattern in one half may not cost the other half lines
+    free, _ = engine._worth(half, cut, 0.003, None)
+    held, _ = engine._worth(half, cut, 0.003, 0.28)
+    assert (held[0].depth if held else 0) < free[0].depth

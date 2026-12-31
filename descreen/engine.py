@@ -107,6 +107,8 @@ SEEN = 0.4       # tones of 0..255: fainter waves are not worth a cut
 HARM = 3.0       # a wave that a cut draws counts this much more than one that it leaves
 THIN = 0.001     # width of cuts for a pattern that stays in step across the page
 THIN_COSTS = 2.0 # they may leave this many times as much
+DRAWN = 0.15     # tones of 0..255: a cut may not draw stronger lines than this in 98% of the plain places,
+HIDDEN = 0.1     # or than this share of the pattern on the page
 PLAIN = 12       # tones of 0..255: more contrast than this is lettering or artwork
 COLOUR = 0.4     # colour differences end at this share of the dot frequency
 GREY = np.array([0.299, 0.587, 0.114], np.float32)
@@ -307,7 +309,8 @@ def _worth(image: np.ndarray, notches: list[Notch], width: float, cutoff: float 
     A narrow cut follows its wave over a long way. Where the wave is, it goes; but an edge of a letter
     holds a little of every wave, and there the cut draws lines beside it. So the wave is followed twice in
     the plain places of the page: over a short way, which is what can be seen there, and over the long way,
-    which is what the cut takes. The depth with the least left over and drawn is used for the whole page.
+    which is what the cut takes. The depth with the least left over and drawn is used for the whole page,
+    but never one that would draw visible lines where there is no wave.
     Also returns how much that is.
     """
     grey = image.mean(2, dtype=np.float32) * np.float32(255 / np.iinfo(image.dtype).max)
@@ -352,6 +355,10 @@ def _worth(image: np.ndarray, notches: list[Notch], width: float, cutoff: float 
         depths = np.linspace(0, 1, 21)
         costs = np.array([cost(d) for d in depths])
         best = min(notch.depth, float(depths[np.argmax(costs <= costs.min() * 1.02 + 1e-6)]))
+        if cutoff:          # nothing but the cuts removes coarse bands, so there they may draw more
+            lines = np.quantile(np.where(np.abs(here) < SEEN, np.abs(cut), 0), 0.98)
+            most = max(DRAWN, HIDDEN * np.quantile(np.abs(here), 0.9))
+            best = min(best, float(depths[depths * lines <= most][-1]))
         return best, cost(best)
 
     with ThreadPoolExecutor(min(4, workers())) as pool:
