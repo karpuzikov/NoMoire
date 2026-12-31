@@ -1,6 +1,6 @@
 # UI/UX acceptance
 
-**Scan Moiré Removal 0.16.1 - Under construction ⚠️** (2026-12-29). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
+**Scan Moiré Removal 0.16.2 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
 
 ## Control contract
 
@@ -33,10 +33,10 @@ States of a scan in the list: Waiting, Reading… / Filter… / Reverse print…
 
 | Check | Result |
 |---|---|
-| `visual_check.py` on Windows at 100% and 125%, 0.16.1 | PASS |
+| `visual_check.py` on Windows at 100% and 125%, 0.16.2 | PASS |
 | `visual_check.py` on Linux at 100% and 125% (0.16.1) and 200% (0.15.0) | PASS |
-| The pictures looked at; everything fits at the default size, text whole with focus | PASS, a selection of them |
-| Real window on Windows: open, Filter, Save, hover and focus of "Remove moiré" | PASS on 0.15.0, NOT RUN on 0.16.1 |
+| The pictures looked at; everything fits at the default size, text whole with focus | PASS on 0.16.1, a selection of them; the window has not changed since |
+| Real window on Windows: open, Filter, Save, hover and focus of "Remove moiré" | PASS on 0.15.0, NOT RUN since |
 | Dropping one scan and a folder, each check mark on and off (simulated drops, hidden window) | PASS |
 | Nothing written while "Save right away" is off; Save all; question before unsaved results are lost | PASS, answer Save in that question NOT RUN on Windows |
 | Check marks and save place after a restart | PASS |
@@ -52,5 +52,5 @@ Fixed on the way: the focus border cut off button text; "Open log" was out of si
 
 ## References
 
-- Look: Upscayl, by the owner's wish (RULES.md). Side-by-side comparison with its current version: **NOT RUN** for 0.16.1.
+- Look: Upscayl, by the owner's wish (RULES.md). Side-by-side comparison with its current version: **NOT RUN** since 0.16.1.
 - UXDT pages read again on 2026-12-29: accessibility checklist, visual accessibility, compliance checklist. Applied: contrast at least 4.5:1 (lowest: 5.1 on a button under the pointer), nothing told by colour alone, visible focus, names for all controls, usable at 200% scaling. Different on purpose: 13 px text, as DESIGN.md sets, not 16 px. A screen reader was **NOT RUN**.

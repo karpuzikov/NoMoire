@@ -18,7 +18,7 @@ PARTS = {}
 
 # ------------------------------------------------------------ descreen
 PARTS['descreen'] = r'''"""Scan moiré removal: detects which pattern a scan has and applies the descreen made for it."""
-__version__ = "0.16.1"
+__version__ = "0.16.2"
 '''
 
 
@@ -1403,7 +1403,7 @@ from typing import Callable
 
 import numpy as np
 from scipy import fft
-from scipy.ndimage import maximum_filter, maximum_filter1d, uniform_filter, uniform_filter1d
+from scipy.ndimage import gaussian_filter, maximum_filter, maximum_filter1d, minimum_filter, uniform_filter, uniform_filter1d
 
 from . import card, mixtures, patterns
 from .patterns import Grid, Pattern, workers
@@ -1491,6 +1491,11 @@ MOST = 20        # notches, strongest peaks first; more of them would echo besid
 ARTWORK = 0.75   # share of the dot frequency up to which lettering and artwork reach
 LIGHT = 0.3      # depth of cuts straight across and down when the ink mixtures are calculated: such a cut
                  # also takes from the edges of letters, which shows as fine lines beside them
+SEEN = 0.4       # tones of 0..255: fainter waves are not worth a cut
+HARM = 3.0       # a wave that a cut draws counts this much more than one that it leaves
+THIN = 0.001     # width of cuts for a pattern that stays in step across the page
+THIN_COSTS = 2.0 # they may leave this many times as much
+PLAIN = 12       # tones of 0..255: more contrast than this is lettering or artwork
 COLOUR = 0.4     # colour differences end at this share of the dot frequency
 GREY = np.array([0.299, 0.587, 0.114], np.float32)
 BEYOND = 1.2     # Reverse print ends at this share of the dot frequency: a print holds nothing finer
@@ -1684,6 +1689,64 @@ def _grid_notches(grids: list[Grid], found: list[Notch], width: float) -> list[N
     return extra
 
 
+def _worth(image: np.ndarray, notches: list[Notch], width: float, cutoff: float | None) -> tuple[list[Notch], float]:
+    """Makes every cut only as deep as it helps the page as a whole.
+
+    A narrow cut follows its wave over a long way. Where the wave is, it goes; but an edge of a letter
+    holds a little of every wave, and there the cut draws lines beside it. So the wave is followed twice in
+    the plain places of the page: over a short way, which is what can be seen there, and over the long way,
+    which is what the cut takes. The depth with the least left over and drawn is used for the whole page.
+    Also returns how much that is.
+    """
+    grey = image.mean(2, dtype=np.float32) * np.float32(255 / np.iinfo(image.dtype).max)
+    h, w = grey.shape
+
+    def blocks(part, k):
+        rows, cols = part.shape[0] // k, part.shape[1] // k
+        part = part[:rows * k, :cols * k]
+        return sum(np.add.reduceat(part[i::k], np.arange(0, cols * k, k), 1) for i in range(k)) / k ** 2
+
+    def soft(part, size):
+        return gaussian_filter(part, size, truncate=3)
+
+    def depth(notch):
+        r = float(np.hypot(notch.fx, notch.fy))
+        k = max(1, round(1 / r / 3))
+        near, far = 0.8 / r / k, 1 / (2 * np.pi * width) / k
+        smooth = soft(blocks(grey, k), 0.7 / r / k)
+        size = 2 * round(2.2 * near) + 1
+        plain = maximum_filter(smooth, size) - minimum_filter(smooth, size) < PLAIN
+        plain[:size] = plain[-size:] = plain[:, :size] = plain[:, -size:] = False
+        rows, cols = np.nonzero(plain)
+        if len(rows) < 200:
+            return notch.depth, 0.0
+        some = np.linspace(0, len(rows) - 1, min(len(rows), 60000)).astype(int)
+        rows, cols = rows[some], cols[some]
+        across = np.exp(-2j * np.pi * notch.fx * np.arange(w)).astype(np.complex64)
+        down = np.exp(-2j * np.pi * notch.fy * np.arange(h)).astype(np.complex64)
+        wave = blocks(grey * across * down[:, None], k)
+        m = max(1, int(far / 4))        # the long way is smooth, so fewer points are enough
+        wide = blocks(wave, m)
+        slope = np.clip((r / cutoff - START) / (1 - START), 0, 1) if cutoff else 0
+        share = 2 * np.cos(slope * np.pi / 2)
+        here = share * (soft(wave.real, near) + 1j * soft(wave.imag, near))[rows, cols]
+        at = [np.minimum(part // m, n - 1) for part, n in zip((rows, cols), wide.shape)]
+        cut = share * (soft(wide.real, far / m) + 1j * soft(wide.imag, far / m))[at[0], at[1]]
+
+        def cost(d):
+            left = np.maximum(np.abs(here - d * cut) - SEEN, 0) ** 2
+            return float(np.mean(left + HARM * np.maximum(left - before, 0)))
+        before = np.maximum(np.abs(here) - SEEN, 0) ** 2
+        depths = np.linspace(0, 1, 21)
+        costs = np.array([cost(d) for d in depths])
+        best = min(notch.depth, float(depths[np.argmax(costs <= costs.min() * 1.02 + 1e-6)]))
+        return best, cost(best)
+
+    with ThreadPoolExecutor(min(4, workers())) as pool:
+        deep = list(pool.map(depth, notches))
+    return [replace(n, depth=d) for n, (d, _) in zip(notches, deep) if d > 0], sum(left for _, left in deep)
+
+
 def _straight(notch: Notch) -> bool:
     return min(abs(notch.fx), abs(notch.fy)) < 0.05 * np.hypot(notch.fx, notch.fy)
 
@@ -1771,6 +1834,17 @@ def plan(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
     if kind not in ALGORITHMS or settings.strength <= 0:
         return None
     result = ALGORITHMS[kind](pattern, image, settings.strength)
+    if result.notches and kind != patterns.LINES:         # stripes of the scanner cover the whole page anyway
+        calculated = Filter(mixtures=result.mixtures)
+        clean = apply_filter(image, calculated) if result.mixtures else image
+        wide, left = _worth(clean, result.notches, result.width, result.cutoff)
+        if not result.seams:        # the band at the seams is measured in widths of these cuts
+            # Narrower cuts draw fainter lines beside letters, but they need a pattern that stays in step
+            # across the page.
+            thin, more = _worth(clean, result.notches, THIN, result.cutoff)
+            if more <= THIN_COSTS * left + 1e-6:
+                wide, result.width = thin, THIN
+        result.notches = wide
     result.strength, result.sharpen = settings.strength, settings.sharpen
     return result
 

@@ -1,14 +1,14 @@
 # Scan Moiré Removal
 
-**Version: 0.16.1 - Under construction ⚠️**
+**Version: 0.16.2 - Under construction ⚠️**
 
-Download [Scan Moire Removal v0.16.01.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.16.01.pyw) and double-click it. Windows, Python 3.11 or newer.
+Download [Scan Moire Removal v0.16.02.pyw](https://raw.githubusercontent.com/karpuzikov/NoMoire/main/Scan%20Moire%20Removal%20v0.16.02.pyw) and double-click it. Windows, Python 3.11 or newer.
 
 Finds out which moiré pattern a scan has, then applies the descreen made for that pattern to the whole picture.
 
 1. **Detect.** The page is searched for repeating patterns that return across it.
 2. **Classify.** The pattern gets one of the types below.
-3. **Descreen.** That type's algorithm builds one fixed filter, which is applied from the first pixel to the last, exactly the same at every pixel: no masks, protected areas or steps that adapt to what is pictured. Where the dots of two or three inks overlap they make a coarser pattern, strongest in dark places. It is calculated from the ink dots with one formula for the whole page and subtracted first. Differences in colour are cut at a lower frequency than brightness, which removes coloured grain and keeps edges sharp.
+3. **Descreen.** That type's algorithm builds one fixed filter, which is applied from the first pixel to the last, exactly the same at every pixel: no masks, protected areas or steps that adapt to what is pictured. Narrow cuts are only as deep as they help the page as a whole, so that they draw no lines beside letters. Where the dots of two or three inks overlap they make a coarser pattern, strongest in dark places. It is calculated from the ink dots with one formula for the whole page and subtracted first. Differences in colour are cut at a lower frequency than brightness, which removes coloured grain and keeps edges sharp.
 
 **Two modes.** *Filter* works as described in step 3 and takes seconds, on the graphics card if there is a suitable NVIDIA one, otherwise on all processor cores. *Reverse print* runs the printing process backwards: it finds each ink's dot grid, then looks for the picture whose simulated print and scan matches yours. One model with the same settings covers the whole picture, but the result at a pixel depends on the dots around it, so it is not one fixed filter. Overall colours are held to those of the filter, and any trace of the dots that is left is calculated and subtracted in the same way. Last, the grain that uneven dots leave is measured in the plain places of the page and lowered with one table for the whole page; a little under half stays, so that the picture looks natural. Fine paper-like texture that looks the same as grain is lowered with it. Patterns without print dots, such as scanner stripes, always get the filter.
 
@@ -36,7 +36,7 @@ Finds out which moiré pattern a scan has, then applies the descreen made for th
 
 **File names:** `_clean_filter` is added for the Filter mode and `_clean_reverse` for Reverse print.
 
-**Command line:** `python "Scan Moire Removal v0.16.01.pyw" scan.jpg` or `python "Scan Moire Removal v0.16.01.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
+**Command line:** `python "Scan Moire Removal v0.16.02.pyw" scan.jpg` or `python "Scan Moire Removal v0.16.02.pyw" FOLDER -o OUTPUT`. Add `--reverse` for the Reverse print mode. Originals are never overwritten.
 
 **Tests:** `pip install pytest`, then `python -m pytest`. `python tests/visual_check.py FOLDER` takes and checks screenshots of every state of the window. **Build the one file:** `python build.py`.
 

@@ -545,3 +545,21 @@ def test_folders_with_equal_names_stay_apart(tmp_path):
     paths = [tmp_path / a / "Scans" / "img001.jpg" for a in "xyx"]
     x, y, again = files.target_folders(paths, "picked", tmp_path)
     assert x == again == tmp_path / "Scans" and y == tmp_path / "Scans (2)"
+
+
+def test_cuts_draw_no_lines_beside_slanted_letters():
+    """A letter edge with the slant of a cut must not get lines beside it; a real pattern still goes."""
+    y, x = np.mgrid[:900, :1200]
+    u, v = 0.0732, 0.0273
+    across = (u * x + v * y) / np.hypot(u, v)
+    letters = np.where((np.abs(across - 600) < 9) & (abs(y - 450) < 250), 235.0, 22.0)
+    noise = np.random.default_rng(1).normal(0, 1.5, letters.shape)
+    wave = 4 * np.cos(2 * np.pi * (u * x + v * y))
+
+    def page(a):
+        return np.clip(a + noise + .5, 0, 255).astype(np.uint8)[..., None].repeat(3, 2)
+    cut = [engine.Notch(u, v, 0.95)]
+    kept, _ = engine._worth(page(letters), cut, 0.003, None)
+    assert not kept or kept[0].depth <= 0.2
+    kept, _ = engine._worth(page(letters + wave), cut, 0.003, None)
+    assert kept and kept[0].depth >= 0.7
