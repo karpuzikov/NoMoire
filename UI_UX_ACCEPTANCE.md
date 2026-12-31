@@ -1,6 +1,6 @@
 # UI/UX acceptance
 
-**Scan Moiré Removal 0.17.2 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
+**Scan Moiré Removal 0.18.0 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
 
 ## Control contract
 
@@ -36,6 +36,7 @@ States of a scan in the list: Waiting, Reading… / Filter… / Reverse print…
 | `visual_check.py` on Windows at 100% and 125%, 0.16.2 | PASS |
 | `visual_check.py` on Linux at 100% and 125% (0.16.1) and 200% (0.15.0) | PASS |
 | The pictures looked at; everything fits at the default size, text whole with focus | PASS on 0.16.1, a selection of them; the window has not changed since |
+| A result with lost rows put back (0.18.0) is a few rows larger: shown at its own size, not stretched | PASS on Linux, NOT RUN on Windows |
 | Real window on Windows: open, Filter, Save, hover and focus of "Remove moiré" | PASS on 0.15.0, NOT RUN since |
 | Dropping one scan and a folder, each check mark on and off (simulated drops, hidden window) | PASS |
 | Nothing written while "Save right away" is off; Save all; question before unsaved results are lost | PASS, answer Save in that question NOT RUN on Windows |

@@ -17,7 +17,7 @@ import numpy as np
 from scipy import fft
 from scipy.ndimage import gaussian_filter, maximum_filter, maximum_filter1d, minimum_filter, uniform_filter, uniform_filter1d
 
-from . import card, mixtures, patterns
+from . import card, joints, mixtures, patterns
 from .patterns import Grid, Pattern, workers
 
 Progress = Callable[[float], None]
@@ -581,11 +581,17 @@ def method_used(pattern: Pattern, settings: Settings, force: bool = False) -> st
 def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
             force: bool = False, progress: Progress | None = None) -> np.ndarray:
     """Descreen a complete scan. A scan without moiré is returned as the same object."""
+    if progress:
+        progress(0.0)
+    if settings.strength > 0 and (pattern.kind in ALGORITHMS or force and pattern.kind in FORCED):
+        found = joints.find(image, pattern)
+        if found:
+            whole, share = progress, 0.3 if settings.method == "filter" else 0.03
+            image = joints.mend(image, found, whole and (lambda done: whole(share * done)))
+            progress = whole and (lambda done: whole(share + (1 - share) * done))
     if method_used(pattern, settings, force) == "reverse":
         from . import reverse
         return reverse.process(image, pattern, settings, force, progress)
-    if progress:
-        progress(0.0)
     chosen = plan(image, pattern, settings, force)
     if chosen is None:
         return image

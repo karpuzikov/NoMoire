@@ -6,6 +6,7 @@ These add to [SOFTWARE_RULES.md](SOFTWARE_RULES.md) and [UI_UX_RULES.md](UI_UX_R
 
 1. **Whole picture only.** No partial moiré removal: the picture is processed from the first pixel to the last.
 2. **Even.** No preferential treatment for any part of the picture. The Filter mode uses one fixed calculation for the page: no masks, protected areas, clamps, bilateral or tile-adaptive steps. Text gets the same processing as everything else.
+   One exception, approved by the owner on 2026-12-31: rows of pixels that the scanner lost are put back before the descreen (`joints.py`). It touches two rows at each joint and only runs where such joints are measured. The descreen after it stays even.
 3. **Full hardware.** Use the graphics card and all processor cores to finish as fast as possible. The result must not depend on which one is used (at most 1 of 255 tones apart).
 4. **Detect, classify, then process.** Each pattern type has its own algorithm. Scans without a pattern, and scans whose pattern is unknown, are left alone and no file is written. The user is told about an unknown pattern, so that it can be added.
 5. **No blur, no colour change.** Overall colours stay as they are in the scan. A cleaner result that costs sharpness is not accepted.
