@@ -10,7 +10,8 @@ from PIL import Image, ImageOps
 Image.MAX_IMAGE_PIXELS = None  # large scans are normal here
 
 EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp")
-SUFFIXES = {"filter": "_clean_filter", "reverse": "_clean_reverse"}
+SUFFIXES = {"filter": "_clean_filter", "reverse": "_clean_reverse", "bendel": "_clean_ai_bendel",
+            "colords": "_clean_ai_colords"}
 
 
 @dataclass

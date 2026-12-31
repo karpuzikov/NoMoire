@@ -31,7 +31,7 @@ class Cancelled(Exception):
 class Settings:
     strength: float = 1.0   # 0..2, how firmly the pattern is removed
     sharpen: float = 0.0    # 0..2, extra crispness on descreened scans
-    method: str = "filter"  # or "reverse": run the printing process backwards (reverse.py)
+    method: str = "filter"  # or "reverse": run the printing process backwards (reverse.py); or a model of ai.py
 
 
 @dataclass(frozen=True)
@@ -566,15 +566,19 @@ def apply_filter(image: np.ndarray, chosen: Filter, progress: Progress | None = 
 
 
 def method_used(pattern: Pattern, settings: Settings, force: bool = False) -> str:
-    """"filter" or "reverse". Patterns without print dots always get the filter."""
+    """"filter", "reverse" or a model of ai.py. Patterns without print dots always get the filter."""
     from . import reverse
-    return "reverse" if settings.method == "reverse" and reverse.handles(pattern, force) else "filter"
+    return settings.method if settings.method != "filter" and reverse.handles(pattern, force) else "filter"
 
 
 def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
             force: bool = False, progress: Progress | None = None) -> np.ndarray:
     """Descreen a complete scan. A scan without moiré is returned as the same object."""
-    if method_used(pattern, settings, force) == "reverse":
+    method = method_used(pattern, settings, force)
+    if method not in ("filter", "reverse"):
+        from . import ai
+        return ai.process(image, pattern, method, progress, force)
+    if method == "reverse":
         from . import reverse
         return reverse.process(image, pattern, settings, force, progress)
     if progress:
