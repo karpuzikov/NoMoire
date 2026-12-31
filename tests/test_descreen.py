@@ -657,3 +657,39 @@ def test_both_modes_share_the_first_steps(scan, monkeypatch):
     number = id(page)
     del page, usual, same
     assert number not in engine._kept          # nothing is kept longer than the scan
+
+
+def test_faint_straight_lines_of_the_print_go_and_lettering_stays():
+    """Plate raster: a faint upright wave that only the dots carry. Lettering gets no lines beside it."""
+    from descreen import steady
+    from descreen.patterns import Grid, Pattern
+    h, w = 900, 1100
+    y, x = np.mgrid[:h, :w]
+    page = np.full((h, w), 190.0)
+    dots = sum(a * np.cos(2 * np.pi * (fx * x + fy * y)) for fx, fy, a in grid(.28, 45, 20))
+    line = 2.5 * np.cos(2 * np.pi * .1 * x + 1)
+    letters = np.zeros((h, w), bool)
+    letters[300:600, 300:700:40] = letters[300:600, 301:700:40] = letters[300:600, 302:700:40] = True
+    page[letters] = 30
+    result = np.clip(np.where(letters, page, page + line), 0, 255).astype(np.uint8)[..., None].repeat(3, 2)
+    clean = np.where(letters, page, page).astype(np.uint8)[..., None].repeat(3, 2)
+    scan = np.clip(page + dots * ~letters, 0, 255).astype(np.uint8)[..., None].repeat(3, 2)
+    pattern = Pattern(patterns.SINGLE, [Grid(.28, 45, 20, 1), Grid(.1, 0, 2.5, .1)])
+    out = steady.remove(result, scan, pattern, .28).astype(float)
+    plain = np.s_[60:240, 60:1040]
+    assert (out - clean)[plain].std() < 0.3 * (result.astype(float) - clean)[plain].std()
+    beside = np.s_[300:600, 260:740]
+    same = steady.remove(clean, scan, pattern, .28).astype(float)
+    assert np.abs(same - clean)[beside].max() <= 1         # nothing to remove, so nothing is drawn
+
+
+def test_line_removal_works_in_16_bit_and_at_the_edges():
+    from descreen import steady
+    from descreen.patterns import Grid, Pattern
+    pattern = Pattern(patterns.SINGLE, [Grid(.28, 45, 20, 1), Grid(.1, 0, 2.5, .1)])
+    page = waves(*grid(.28, 45, 20), size=(503, 611), noise=0)
+    result = waves((.1, 0, 2.5), size=(503, 611), noise=0)
+    small = steady.remove(result, page, pattern, .28)
+    large = steady.remove(result.astype(np.uint16) * 257, page.astype(np.uint16) * 257, pattern, .28)
+    assert small.shape == result.shape and large.dtype == np.uint16
+    assert np.abs(large / 257 - small).max() <= 1

@@ -1,6 +1,6 @@
 # Scan Moiré Removal
 
-**Version: 0.18.5 - Under construction ⚠️**
+**Version: 0.19.0 - Under construction ⚠️**
 
 Removes print dots and moiré from scans.
 

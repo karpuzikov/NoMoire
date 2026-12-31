@@ -810,6 +810,7 @@ def _process(image, pattern, settings, force, progress, steps, size) -> np.ndarr
     # Where print and model differ a little, a trace of the dots is left. It is known where the
     # dots are, so the trace is measured over the page and taken out everywhere in one go.
     out = engine.apply_filter(out, engine.leftovers(out, image, pattern, chosen), scan=image)
+    out = engine._without_lines(out, image, pattern, settings.strength)
     out = _without_grain(out, pattern, settings.strength)
     if settings.sharpen:
         out = engine.apply_filter(out, engine.Filter(sharpen=settings.sharpen))

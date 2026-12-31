@@ -18,7 +18,7 @@ import numpy as np
 from scipy import fft
 from scipy.ndimage import gaussian_filter, maximum_filter, maximum_filter1d, minimum_filter, uniform_filter, uniform_filter1d
 
-from . import card, joints, mixtures, patterns
+from . import card, joints, mixtures, patterns, steady
 from .patterns import Grid, Pattern, workers
 
 Progress = Callable[[float], None]
@@ -601,12 +601,20 @@ def _signature(pattern: Pattern) -> tuple:
     return pattern.kind, pattern.scale, tuple(pattern.grids)
 
 
+def _without_lines(result: np.ndarray, scan: np.ndarray, pattern: Pattern, strength: float) -> np.ndarray:
+    if ALGORITHMS.get(pattern.kind) is not _dots:
+        return result
+    return steady.remove(result, scan, pattern, _dot_frequency(pattern), strength)
+
+
 def filtered(image: np.ndarray, pattern: Pattern, strength: float, force: bool = False,
              progress: Progress | None = None) -> tuple[Filter | None, np.ndarray]:
     """The filter for this scan and the filtered scan, without sharpening."""
     def make():
         chosen = plan(image, pattern, Settings(strength), force)
-        return chosen, image if chosen is None else apply_filter(image, chosen, progress)
+        if chosen is None:
+            return chosen, image
+        return chosen, _without_lines(apply_filter(image, chosen, progress), image, pattern, strength)
     return _once(image, ("filtered", _signature(pattern), strength, force), make)
 
 
@@ -640,4 +648,4 @@ def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings()
     chosen = plan(image, pattern, settings, force)
     if chosen is None:
         return image
-    return apply_filter(image, chosen, progress)
+    return _without_lines(apply_filter(image, chosen, progress), image, pattern, settings.strength)
