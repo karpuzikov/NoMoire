@@ -1,6 +1,6 @@
 # UI/UX acceptance
 
-**Scan Moiré Removal 0.18.0 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
+**Scan Moiré Removal 0.18.1 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
 
 ## Control contract
 
@@ -11,6 +11,10 @@ All buttons are 34 px high (icon buttons 28 px), have a 2 px focus border that t
 | Select scans / Select folder | choose what to work on | none | Ctrl+O |
 | Process dropped files at once | start on dropped files without "Remove moiré" | remembered | Space |
 | Folder button before a name or path | open its place, file selected | opens the file manager | Space |
+| Open folder, after a run or a save | open the folder of the results, file selected if there is one | opens the file manager | Space |
+| Filter / Reverse print / Report in a row of the list | open that finished file; also before it is saved | opens the program for that file type | Space |
+| Folder button in a row, once saved | show the result in its folder | opens the file manager | Space |
+| Double-click a row | open all finished files of that scan | the same | Enter |
 | Clean it anyway | process faint or small dots; shown only then | none | Space |
 | Save pattern report… | save a report of an unknown pattern; shown only then | writes the chosen zip | Space |
 | Filter / Reverse print / Both | choose the mode | none | arrows |
@@ -29,7 +33,7 @@ States of a scan in the list: Waiting, Reading… / Filter… / Reverse print…
 
 ## Results
 
-**Windows:** Windows 11 Pro 10.0.29728, 3840×2160 at 100%, RTX GPU, the published one file, Python packages from `dependencies/`. **Linux:** Qt without a screen. Pictures come from `python tests/visual_check.py FOLDER` (13 states at up to three window sizes, made-up scans); they are not kept in this repository.
+**Windows:** Windows 11 Pro 10.0.29728, 3840×2160 at 100%, RTX GPU, the published one file, Python packages from `dependencies/`. **Linux:** Qt without a screen. Pictures come from `python tests/visual_check.py FOLDER` (14 states at up to three window sizes, made-up scans); they are not kept in this repository.
 
 | Check | Result |
 |---|---|
@@ -37,6 +41,8 @@ States of a scan in the list: Waiting, Reading… / Filter… / Reverse print…
 | `visual_check.py` on Linux at 100% and 125% (0.16.1) and 200% (0.15.0) | PASS |
 | The pictures looked at; everything fits at the default size, text whole with focus | PASS on 0.16.1, a selection of them; the window has not changed since |
 | A result with lost rows put back (0.18.0) is a few rows larger: shown at its own size, not stretched | PASS on Linux, NOT RUN on Windows |
+| Buttons in the list (0.18.1): both results, folder, double-click and Enter, after "Save all", after Stop, a file that is gone | PASS on Linux with simulated opening (MOCK), NOT RUN on Windows |
+| `visual_check.py` with the buttons in the list at 100%, 0.18.1; pictures looked at | PASS on Linux, NOT RUN on Windows |
 | Real window on Windows: open, Filter, Save, hover and focus of "Remove moiré" | PASS on 0.15.0, NOT RUN since |
 | Dropping one scan and a folder, each check mark on and off (simulated drops, hidden window) | PASS |
 | Nothing written while "Save right away" is off; Save all; question before unsaved results are lost | PASS, answer Save in that question NOT RUN on Windows |

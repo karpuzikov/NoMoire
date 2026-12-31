@@ -68,7 +68,7 @@ def main(folder: Path):
     first = work / "A scan with a very long name that would never fit on one line of the panel 0001.png"
     scan.save(first)
     for n in range(2, 7):
-        scan.save(work / f"scan {n}.png")
+        scan.crop((0, 0, 450, 550)).save(work / f"scan {n}.png")     # small, so that the list is soon done
     Image.new("RGB", (500, 500), "white").save(work / "blank.png")
     (work / "damaged.jpg").write_bytes(b"no picture")
     window = gui.Window()
@@ -117,6 +117,9 @@ def main(folder: Path):
     shoot("8-list-done")
     window.save_all_button.click()
     shoot("8b-list-saved")
+    for n in range(6):                          # the widest row: both results and their folder
+        window.show_results(n, [work / "a_clean_filter.png", work / "a_clean_reverse.png"])
+    shoot("8c-list-both")
     window.picked = work
     window.place.choose("picked")
     window.show_state()

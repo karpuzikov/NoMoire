@@ -541,6 +541,66 @@ def test_dropped_scans_and_folders_and_where_results_go(tmp_path, scan, monkeypa
     again.close()
 
 
+def test_the_list_opens_results_and_their_folders(tmp_path, scan, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from descreen import app as gui
+    app = QApplication.instance() or QApplication([])
+    opened, shown, errors = [], [], []
+    monkeypatch.setattr(gui.places, "open_file", opened.append)
+    monkeypatch.setattr(gui.places, "reveal", shown.append)
+    monkeypatch.setattr(gui.Window, "show_error", lambda self, m: errors.append(m))
+    monkeypatch.setattr(gui.engine, "process", lambda pixels, *a, **k: 255 - pixels)
+    monkeypatch.setattr(gui.engine, "method_used", lambda pattern, settings, force=False: settings.method)
+    monkeypatch.setattr(gui.reverse, "device_name", lambda: "processor")
+    for name in "ab":
+        Image.fromarray(scan[:260, :260]).save(tmp_path / f"{name}.png")
+    window = gui.Window()
+    window.show()
+    window.place.choose("same")
+    window.method.choose("both")
+
+    def run():
+        window.run_button.click()
+        while window.job:
+            app.processEvents()
+
+    def buttons(row):
+        cell = window.table.itemWidget(window.table.topLevelItem(row), gui.OPEN)
+        return cell.findChildren(QPushButton) if cell else []
+
+    window.take([tmp_path])
+    assert not buttons(0)                       # nothing to open yet
+    window.open_results(window.made.get(0, ()))
+    run()
+    assert [b.text() for b in buttons(1)] == ["Filter", "Reverse print"]        # not saved: no folder yet
+    buttons(1)[1].click()
+    assert opened[-1].parent.parent == window.session and opened[-1].exists()
+    window.save_all_button.click()
+    folder, first, second = buttons(1)          # now the saved files, not the copies that are gone
+    first.click()
+    second.click()
+    assert opened[-2:] == [tmp_path / "b_clean_filter.png", tmp_path / "b_clean_reverse.png"]
+    folder.click()
+    assert shown == [tmp_path / "b_clean_filter.png"]
+    window.status.button.click()
+    assert window.status.button.text() == "Open folder" and shown[-1] == tmp_path
+    window.table.setCurrentItem(window.table.topLevelItem(0))
+    opened.clear()
+    QTest.keyClick(window.table, Qt.Key_Return)
+    assert opened == [tmp_path / "a_clean_filter.png", tmp_path / "a_clean_reverse.png"]
+    (tmp_path / "a_clean_filter.png").unlink()
+    buttons(0)[1].click()
+    assert len(errors) == 1 and len(opened) == 2
+    window.save_now.setChecked(True)            # saved during the run: all buttons at once
+    run()
+    assert [b.text() for b in buttons(0)] == ["", "Filter", "Reverse print"]
+    window.take([tmp_path])
+    assert not buttons(0)
+    window.close()
+
+
 def test_folders_with_equal_names_stay_apart(tmp_path):
     paths = [tmp_path / a / "Scans" / "img001.jpg" for a in "xyx"]
     x, y, again = files.target_folders(paths, "picked", tmp_path)
