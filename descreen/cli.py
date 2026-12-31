@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import ai, engine, files, patterns, places, report
+from . import engine, files, patterns, places, report
 
 
 def main(argv: list[str]) -> int:
@@ -15,19 +15,16 @@ def main(argv: list[str]) -> int:
         prog="descreen", description="Remove moiré and print dots from whole scans.")
     parser.add_argument("inputs", nargs="+", type=Path, help="scans or folders of scans")
     parser.add_argument("-o", "--output", type=Path,
-                        help="output folder (default: next to each scan, with _clean_filter, _clean_reverse or _clean_ai_… added)")
+                        help="output folder (default: next to each scan, with _clean_filter or _clean_reverse added)")
     defaults = engine.Settings()
     parser.add_argument("--strength", type=float, default=defaults.strength, help="0 to 2")
     parser.add_argument("--sharpen", type=float, default=defaults.sharpen, help="0 to 2")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--reverse", action="store_true",
-                      help="run the printing process backwards instead of filtering (slower, needs PyTorch)")
-    mode.add_argument("--ai", choices=list(ai.MODELS),
-                      help="use a local AI model instead of filtering (downloaded once, needs PyTorch)")
+    parser.add_argument("--reverse", action="store_true",
+                        help="run the printing process backwards instead of filtering (slower, needs PyTorch)")
     parser.add_argument("--force", action="store_true",
                         help="also descreen scans whose dots are faint or only in small spots")
     args = parser.parse_args(argv)
-    settings = engine.Settings(args.strength, args.sharpen, args.ai or ("reverse" if args.reverse else "filter"))
+    settings = engine.Settings(args.strength, args.sharpen, "reverse" if args.reverse else "filter")
 
     paths = [p for item in args.inputs for p in (files.scans_in(item) if item.is_dir() else [item])]
     failed, log = 0, places.Log("run")

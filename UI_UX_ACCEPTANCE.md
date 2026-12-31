@@ -1,6 +1,6 @@
 # UI/UX acceptance
 
-**Scan Moiré Removal 0.17.0 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
+**Scan Moiré Removal 0.17.1 - Under construction ⚠️** (2026-12-31). Rules: [UI_UX_RULES.md](UI_UX_RULES.md), [SOFTWARE_RULES.md](SOFTWARE_RULES.md), [RULES.md](RULES.md).
 
 ## Control contract
 
@@ -13,17 +13,17 @@ All buttons are 34 px high (icon buttons 28 px), have a 2 px focus border that t
 | Folder button before a name or path | open its place, file selected | opens the file manager | Space |
 | Clean it anyway | process faint or small dots; shown only then | none | Space |
 | Save pattern report… | save a report of an unknown pattern; shown only then | writes the chosen zip | Space |
-| Filter / Reverse print / Both / AI Bendel / AI ColorDS | choose the mode | none; the first run of an AI mode downloads its model | arrows |
-| Removal strength, Sharpen, Reset | set the filter; put both back; disabled for AI modes | none | arrows |
+| Filter / Reverse print / Both | choose the mode | none | arrows |
+| Removal strength, Sharpen, Reset | set the filter; put both back | none | arrows |
 | Subfolder / Same folder / Picked, Change folder | choose where results go | remembered | arrows |
 | Remove moiré / Stop | start or stop the work | never saves by itself | Esc stops |
 | Save right away | save each result when it is ready | writes files; remembered | Space |
-| Save Filter / Save Reverse print / Save AI Bendel / Save AI ColorDS / Save all | save what is not saved yet | writes files | Space |
+| Save Filter / Save Reverse print / Save all | save what is not saved yet | writes files | Space |
 | Picture | compare: click moves the line, right button moves the picture, wheel zooms, double-click 100% or fit | none | arrows, Shift+arrows, + - 0 1 |
 | Left and right choice on the picture | what each side shows | none | arrows |
 | Folder button, Open log | open the logs folder; open the log of this or the last run | none | Space |
 
-States of a scan in the list: Waiting, Reading… / Filter… / Reverse print… / AI Bendel… / AI ColorDS…, ✓ Cleaned, – No pattern to remove, ? Unknown pattern, ✕ Failed with the reason, – Stopped. Running work shows its stage, a bar, the count and the elapsed time.
+States of a scan in the list: Waiting, Reading… / Filter… / Reverse print…, ✓ Cleaned, – No pattern to remove, ? Unknown pattern, ✕ Failed with the reason, – Stopped. Running work shows its stage, a bar, the count and the elapsed time.
 
 **Clicks:** drop with both check marks on: 0 clicks to saved files. Drop with one or none: 1 to 3.
 
@@ -34,8 +34,7 @@ States of a scan in the list: Waiting, Reading… / Filter… / Reverse print…
 | Check | Result |
 |---|---|
 | `visual_check.py` on Windows at 100% and 125%, 0.16.2 | PASS |
-| `visual_check.py` on Linux at 100% (0.17.0), 125% (0.16.1) and 200% (0.15.0) | PASS |
-| Both AI modes from the command line on Windows with an RTX card, trial of 0.17.0 | PASS; in the window on Windows: NOT RUN |
+| `visual_check.py` on Linux at 100% and 125% (0.16.1) and 200% (0.15.0) | PASS |
 | The pictures looked at; everything fits at the default size, text whole with focus | PASS on 0.16.1, a selection of them; the window has not changed since |
 | Real window on Windows: open, Filter, Save, hover and focus of "Remove moiré" | PASS on 0.15.0, NOT RUN since |
 | Dropping one scan and a folder, each check mark on and off (simulated drops, hidden window) | PASS |

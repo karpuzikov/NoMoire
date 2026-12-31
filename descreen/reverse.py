@@ -40,7 +40,7 @@ def _torch():
     try:
         import torch
     except ImportError as error:
-        raise Unavailable("This mode needs PyTorch. Close the program and start it again "
+        raise Unavailable("Reverse print needs PyTorch. Close the program and start it again "
                           "with an internet connection, so that it can be installed.") from error
     return torch
 

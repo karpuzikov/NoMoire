@@ -10,8 +10,7 @@ from PIL import Image, ImageOps
 Image.MAX_IMAGE_PIXELS = None  # large scans are normal here
 
 EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp")
-SUFFIXES = {"filter": "_clean_filter", "reverse": "_clean_reverse", "bendel": "_clean_ai_bendel",
-            "colords": "_clean_ai_colords"}
+SUFFIXES = {"filter": "_clean_filter", "reverse": "_clean_reverse"}
 
 
 @dataclass
@@ -84,7 +83,8 @@ def default_output(source: str | Path, folder: str | Path | None = None, method:
 
 
 def scans_in(folder: str | Path) -> list[Path]:
-    made_here = ("_clean", *SUFFIXES.values())      # "_clean" was used up to 0.8.3
+    # "_clean" was used up to 0.8.3, the AI endings only in 0.17.0
+    made_here = ("_clean", "_clean_ai_bendel", "_clean_ai_colords", *SUFFIXES.values())
     return sorted(p for p in Path(folder).iterdir()
                   if p.is_file() and p.suffix.lower() in EXTENSIONS and not p.stem.endswith(made_here))
 

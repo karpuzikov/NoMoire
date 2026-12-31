@@ -11,9 +11,9 @@ These add to [SOFTWARE_RULES.md](SOFTWARE_RULES.md) and [UI_UX_RULES.md](UI_UX_R
 5. **No blur, no colour change.** Overall colours stay as they are in the scan. A cleaner result that costs sharpness is not accepted.
 6. **No automatic settings** that change the look without being asked for. Unknown scanners made most of the scans.
 7. **No added patterns.** Compare every change with the version before it on real scans: dark areas, gradients, hair and the places beside letters first.
-8. **Originals are never changed.** Results go to a `clean` subfolder, the same folder or a picked one, with `_clean_filter`, `_clean_reverse` or `_clean_ai_…` added.
+8. **Originals are never changed.** Results go to a `clean` subfolder, the same folder or a picked one, with `_clean_filter` or `_clean_reverse` added.
 9. **Reverse print** runs the printing process backwards. It is a mode of its own beside Filter, not one fixed filter. Never clear the grain out completely, or the result looks like a heavily compressed JPEG.
-10. **AI modes are optional.** Never preselected, never part of another mode, and nothing is downloaded or loaded before one is started. They react to content, so rule 2 cannot hold for the model itself; everything around it (reducing, colours) is one calculation for the page. Scans stay on the computer. Only model files with the pinned checksum are used.
+10. **No model that draws the picture.** AI modes that made the pixels themselves (0.17.0) were rejected by the owner: they redrew the scan. Every pixel comes from the calculations above.
 
 ## Window
 

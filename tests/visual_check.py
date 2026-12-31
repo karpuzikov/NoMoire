@@ -103,13 +103,6 @@ def main(folder: Path):
     wait()
     window.save_buttons["filter"].click()
     shoot("5-cleaned-and-saved")
-    for name in gui.ai.MODELS:                  # as if both models had been used; nothing is downloaded
-        window.models.buttons[name].click()
-        window.results[name] = window.results["filter"]
-        window.view.set_result(name, window.view.images["filter"])
-    window.show_state()
-    shoot("5b-ai-modes")
-    window.method.buttons["filter"].click()
     window.take([work])
     window.run_button.click()
     wait(lambda: window.table.topLevelItem(2).text(1).endswith("…"))

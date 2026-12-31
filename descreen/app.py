@@ -17,12 +17,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QScrollArea, QSlider, QStackedWidget, QToolTip, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import __version__, ai, card, engine, files, patterns, places, report, reverse
+from . import __version__, card, engine, files, patterns, places, report, reverse
 
 FILTER = "Scans (" + " ".join("*" + e for e in files.EXTENSIONS) + ")"
-NAMES = {"original": "Original", "filter": "Filter", "reverse": "Reverse print", "bendel": "AI Bendel", "colords": "AI ColorDS"}
-METHODS = {"filter": ("filter",), "reverse": ("reverse",), "both": ("filter", "reverse"),
-           **{name: (name,) for name in ai.MODELS}}
+NAMES = {"original": "Original", "filter": "Filter", "reverse": "Reverse print"}
+METHODS = {"filter": ("filter",), "reverse": ("reverse",), "both": ("filter", "reverse")}
 DARK, PANEL, RAISED, TEXT, ACCENT = "#0f172a", "#1e293b", "#334155", "#cbd5e1", "#4f46e5"
 STYLE = f"""
 QMainWindow, QScrollArea, #panel {{ background: {PANEL}; border: none; }}
@@ -54,7 +53,6 @@ QCheckBox:focus {{ border-color: #818cf8; }}
 QSlider {{ min-height: 22px; }}
 QSlider::groove:horizontal {{ height: 8px; border-radius: 4px; background: {RAISED}; }}
 QSlider::sub-page:horizontal {{ border-radius: 4px; background: #64748b; }}
-QSlider::handle:horizontal:disabled {{ background: #475569; }}
 QSlider::handle:horizontal {{ width: 18px; margin: -5px 0; border-radius: 9px; background: {TEXT}; }}
 QSlider::handle:horizontal:focus {{ background: white; border: 3px solid #818cf8; }}
 QTreeWidget {{ background: {DARK}; alternate-background-color: #131d33; border: none; font-size: 13px; }}
@@ -126,11 +124,6 @@ class Choice(QFrame):
             self.buttons[key] = button
             row.addWidget(button)
         next(iter(self.buttons.values())).setChecked(True)
-
-    def adopt(self, key: str, button: QPushButton):
-        """A button of another row belongs to this choice too."""
-        self.group.addButton(button)
-        self.buttons[key] = button
 
     def value(self) -> str:
         return next(key for key, button in self.buttons.items() if button.isChecked())
@@ -237,18 +230,15 @@ class CompareView(QWidget):
         self.images[method] = image
         if known:
             self.update()
+        elif "filter" in self.images and "reverse" in self.images:
+            self._sides_changed("filter", "reverse")
         else:
-            others = [name for name in self.images if name not in ("original", method)]
-            if method == "filter" and others:
-                self._sides_changed("filter", others[-1])
-            else:
-                self._sides_changed("filter" if "filter" in others else "original", method)
+            self._sides_changed("original", method)
 
     def _sides_changed(self, left: str, right: str):
         for side, key in zip(self.sides, (left, right)):
             for name, button in side.buttons.items():
                 button.setEnabled(name in self.images)
-                button.setVisible(name in self.images or name not in ai.MODELS)
             side.choose(key)
             side.setVisible(len(self.images) > 1)
             side.adjustSize()
@@ -412,18 +402,9 @@ class Job(QThread):
             if item is not None:
                 self.item.emit(item, f"{NAMES[method]}…")
             tell(0.0)
-            if method in ai.MODELS and not ai.ready(method):
-                size = ai.MODELS[method].megabytes
-                self.log.write(f"  downloading {ai.MODELS[method].title}")
-
-                def loading(done):
-                    if self.isInterruptionRequested():
-                        raise engine.Cancelled
-                    self.progress.emit(start, f"{label}Downloading {NAMES[method]}, {done * size:.0f} of {size} MB…")
-                ai.fetch(method, loading)
             result = engine.process(scan.pixels, pattern, replace(self.settings, method=method), self.force, tell)
             seconds = time.perf_counter() - began
-            where = reverse.device_name() if method != "filter" else "graphics card" if card.used else "processor"
+            where = reverse.device_name() if method == "reverse" else "graphics card" if card.used else "processor"
             self.log.write("  nothing to remove" if result is scan.pixels else
                            f"  {NAMES[method]} took {seconds:.1f} s on the {where}")
             yield method, result, seconds
@@ -628,14 +609,6 @@ class Window(QMainWindow):
                          ("reverse", "Runs the printing process backwards. Takes a minute or more"),
                          ("both", "Runs both, so that you can compare them")):
             self.method.buttons[key].setToolTip(tip)
-        self.models = Choice({name: NAMES[name] for name in ai.MODELS})      # optional, never chosen by itself
-        for name, model in ai.MODELS.items():
-            button = self.models.buttons[name]
-            button.setToolTip(f"{model.title}. Runs on this computer. May lose or invent fine detail.\n"
-                              f"Downloads {model.megabytes} MB the first time")
-            self.method.adopt(name, button)
-        self.method.choose("filter")
-        self.method.group.buttonClicked.connect(self.show_state)
         self.sliders, sliders = {}, QVBoxLayout()
         sliders.setSpacing(2)
         for name, text, tip in (
@@ -652,7 +625,7 @@ class Window(QMainWindow):
             sliders.addWidget(caption)
             sliders.addWidget(slider)
         self.reset_settings()
-        self.reset_button = reset = QPushButton("Reset")
+        reset = QPushButton("Reset")
         reset.setToolTip("Put both sliders back")
         reset.clicked.connect(self.reset_settings)
 
@@ -691,7 +664,7 @@ class Window(QMainWindow):
 
         self.save_title = label("Step 4", "step")
         self.save_buttons = {}
-        for method in list(NAMES)[1:]:
+        for method in ("filter", "reverse"):
             button = QPushButton(f"Save {NAMES[method]}")
             button.clicked.connect(lambda _=False, method=method: self.save([method]))
             self.save_buttons[method] = button
@@ -713,12 +686,11 @@ class Window(QMainWindow):
                      14, label("Step 1", "step"), left(self.open_button, self.folder_button), self.instant,
                      self.found, self.force,
                      left(self.report_button),
-                     12, label("Step 2", "step"), left(self.method), label("AI model (optional)"), left(self.models), 2, sliders, left(reset),
+                     12, label("Step 2", "step"), left(self.method), 2, sliders, left(reset),
                      12, label("Step 3", "step"), label("Save results in"), left(self.place), self.output_label,
                      left(self.output_button), left(self.run_button, self.save_now),
                      self.bar, self.status,
-                     12, self.save_title, left(self.save_buttons["filter"], self.save_buttons["reverse"], self.save_all_button),
-                     left(*(self.save_buttons[name] for name in ai.MODELS))):
+                     12, self.save_title, left(*self.save_buttons.values(), self.save_all_button)):
             if isinstance(item, int):
                 side.addSpacing(item)
             elif isinstance(item, QWidget):
@@ -767,17 +739,15 @@ class Window(QMainWindow):
         self.output_button.setVisible(picked)
         self.stack.setCurrentWidget(self.table if whole else self.view)
         for part in (self.open_button, self.folder_button, self.instant, self.place, self.output_button, self.save_now, self.method,
-                     self.models, self.force):
+                     *self.sliders.values(), self.force):
             part.setEnabled(not busy)
-        for part in (*self.sliders.values(), self.reset_button):         # the models have nothing to set
-            part.setEnabled(not busy and self.method.value() not in ai.MODELS)
         self.run_button.setText("Stop" if busy else "Remove moiré")
         self.run_button.setEnabled(busy or whole or self.scan is not None)
         self.bar.setVisible(busy)
         self.save_all_button.setVisible(whole)
         self.save_all_button.setEnabled(bool(self.unsaved) and not busy)
         for method, button in self.save_buttons.items():
-            button.setVisible(not whole and (method in self.results or method not in ai.MODELS))
+            button.setVisible(not whole)
             button.setEnabled(method in self.results and not busy)
         self.log_button.setEnabled(places.latest_log() is not None)
 
@@ -1038,15 +1008,14 @@ class Window(QMainWindow):
         self.results[method] = result
         self.new.append(method)
         self.view.set_result(method, to_qimage(replace(self.scan, pixels=result)))
-        self.save_buttons[method].setVisible(True)
         self.save_buttons[method].setEnabled(True)
         self.times.append(f"✓ {NAMES[method]}: {seconds:.1f} s"
-                          + (f" on the {reverse.device_name()}" if method != "filter" or card.used else ""))
+                          + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else ""))
 
     def on_finished(self):
         text = "\n".join(self.times) or "– No pattern to remove"
-        if self.job.methods != ("filter",) and not reverse.handles(self.pattern, self.job.force) and self.times:
-            text += "\nThis scan has no print dots, so the filter was used"
+        if "reverse" in self.job.methods and not reverse.handles(self.pattern, self.job.force) and self.times:
+            text += "\nNo dots to reverse, so the filter was used"
         self.finish(text)
         if self.save_now.isChecked() and self.new and self.save(self.new):
             self.say(f"{text}\n{self.status.text.text()}", self.status.path)
