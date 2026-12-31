@@ -55,6 +55,17 @@ def test_a_scan_without_lost_rows_keeps_every_pixel(whole):
     assert engine.process(whole, pattern).shape == whole.shape
 
 
+def test_faint_dots_are_enough(whole):
+    """The dots hardly show above the noise, but the joints are still found, and none where there are none."""
+    scan, line = damaged(whole, 0)
+    noise = np.random.default_rng(2)
+    scan, same = (np.clip(64 + a * .5 + noise.normal(0, 160, a.shape), 0, 255).astype(np.uint8) for a in (scan, whole))
+    found = joints.find(scan, patterns.detect(scan))
+    assert found and not found.sideways
+    assert np.abs(np.array(found.rows) - (line[:, 0] - np.arange(len(line)))).max() < 3     # each lost row moves the next joint up
+    assert joints.find(same, patterns.detect(same)) is None
+
+
 def test_the_whole_way(whole):
     scan, line = damaged(whole, .012)
     steps = []

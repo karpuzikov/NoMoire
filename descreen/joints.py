@@ -23,7 +23,7 @@ PIECE = 32        # columns that are read together when the dots are followed
 APART = 6         # rows above and below a line that are compared
 TILTS = np.arange(-.03, .0301, .00125)
 MOVES = np.arange(-1.6, 1.61, .1)
-STANDS_OUT = 6.5  # times the usual variation, all joints together
+STANDS_OUT = 8    # how far the joints rise above the same lines moved elsewhere, in their usual variation
 NEARLY = .35      # of a row: a joint that lost clearly more or less than one row is left alone
 REACH = 6         # pixels around a lost one that it is calculated from
 WIDE = 256        # columns that are calculated together
@@ -86,7 +86,7 @@ def _comb(gains: np.ndarray, least: int) -> tuple[float, float, float] | None:
 
 
 def _search(grey: np.ndarray, dots: np.ndarray):
-    """(strength, tilt, spacing, first row, how far the page below a joint has moved) of the likeliest joints."""
+    """(how clearly they stand out, tilt, spacing, first row, how far the page below a joint has moved) of the likeliest joints."""
     turns = _turns(grey, dots)
     h, pieces = turns.shape[1:]
     middle = (np.arange(pieces) + .5) * PIECE - grey.shape[1] / 2
@@ -116,7 +116,7 @@ def _search(grey: np.ndarray, dots: np.ndarray):
             best = (*comb[:1], float(TILTS[n]), *comb[1:], every[n])
     if best is None:
         return None
-    strength, tilt, spacing, first, gains = best
+    _, tilt, spacing, first, gains = best
     rows = np.rint(np.arange(first, h, spacing)).astype(int)
     move = float(MOVES[gains[:, rows].mean(1).argmax()])
 
@@ -134,7 +134,24 @@ def _search(grey: np.ndarray, dots: np.ndarray):
             for s in np.arange(-.5, .51, .125) for f in np.arange(-4, 4.1, .5)]
     with ThreadPoolExecutor(workers()) as pool:
         tilt, spacing, first = fine[int(np.argmax(list(pool.map(along, fine))))]
-    return strength, float(tilt), float(spacing), float(first), move
+    if abs(move + 1) >= NEARLY:
+        return 0., float(tilt), float(spacing), float(first), move
+
+    # The same lines are tried at other places on the page. Real joints show at one place only, even when each one is faint.
+    def shown(start):
+        teeth = np.arange(start % spacing, h, spacing)[:, None]
+        best = -np.inf
+        for t in np.arange(-3, 4) * .0004:
+            for f in range(-3, 4):
+                at = np.rint(teeth + f - (tilt + t) * middle).astype(int)
+                sure = (at > APART) & (at < h - APART)
+                best = max(best, float(gain[np.clip(at, 0, h - 1), column][sure].mean()))
+        return best
+
+    with ThreadPoolExecutor(workers()) as pool:
+        here, *others = pool.map(shown, [first, *(first + spacing * np.arange(2, 13) / 14)])
+    clear = (here - np.median(others)) / (np.std(others) + .004) if here > 0 else 0.
+    return float(clear), float(tilt), float(spacing), float(first), move
 
 
 def _known(image: np.ndarray, rows: np.ndarray, columns: np.ndarray, down: np.ndarray, reach: int = REACH) -> np.ndarray:
@@ -213,7 +230,7 @@ def find(image: np.ndarray, pattern: Pattern) -> Joints | None:
     for sideways in (False, True):
         page, waves = (np.ascontiguousarray(grey.T), points[:, ::-1]) if sideways else (grey, points)
         found = _search(page, waves)
-        if found and found[0] > STANDS_OUT and abs(found[4] + 1) < NEARLY:
+        if found and found[0] > STANDS_OUT:
             place, _ = _place(page, *found[1:4])
             return Joints(place.rows, place.tilt, sideways)
     return None
