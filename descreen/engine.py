@@ -9,6 +9,7 @@ not add clamping, edge-aware smoothing, masks or anything else that adapts to co
 """
 from __future__ import annotations
 
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Callable
@@ -69,6 +70,7 @@ class Filter:
                            8 / self.mixtures.dots if self.mixtures else 0, 8)))
 
     def response(self, fy: np.ndarray, fx: np.ndarray) -> np.ndarray:
+        """fy is one column of frequencies, fx one row."""
         square = fx ** 2 + fy ** 2
         keep = np.ones(square.shape, np.float32)
         if self.cutoff:
@@ -77,8 +79,11 @@ class Filter:
             keep = np.cos(slope * np.pi / 2)
         for notch in self.notches:
             for sign in (1, -1):
-                far = (fx - sign * notch.fx) ** 2 + (fy - sign * notch.fy) ** 2
-                keep = keep * (1 - notch.depth * np.exp(-far / (2 * self.width ** 2)))
+                down, across = fy[:, 0] - sign * notch.fy, fx[0] - sign * notch.fx
+                # Beyond 7 widths a cut takes less than these numbers can hold.
+                rows, cols = (np.flatnonzero(np.abs(off) < 7 * self.width) for off in (down, across))
+                taken = (np.exp(-off[at] ** 2 / (2 * self.width ** 2)) for off, at in ((down, rows), (across, cols)))
+                keep[np.ix_(rows, cols)] *= 1 - notch.depth * np.outer(*taken)
         for seam in self.seams:
             for sign in (1, -1):
                 off = (fy - sign * seam.fy) ** 2
@@ -572,6 +577,39 @@ def apply_filter(image: np.ndarray, chosen: Filter, progress: Progress | None = 
     return out
 
 
+_kept: dict[int, tuple[weakref.ref, dict]] = {}
+
+
+def _once(image: np.ndarray, what, make):
+    """Filter and Reverse print need the same first steps, so with "Both" they are made only once.
+    What is made is kept as long as the scan itself."""
+    number = id(image)
+    if number not in _kept or _kept[number][0]() is not image:
+        _kept[number] = weakref.ref(image, lambda gone: _forget(number, gone)), {}
+    made = _kept[number][1]
+    if what not in made:
+        made[what] = make()
+    return made[what]
+
+
+def _forget(number: int, gone: weakref.ref):
+    if _kept and number in _kept and _kept[number][0] is gone:      # nothing is left of it when the program ends
+        del _kept[number]
+
+
+def _signature(pattern: Pattern) -> tuple:
+    return pattern.kind, pattern.scale, tuple(pattern.grids)
+
+
+def filtered(image: np.ndarray, pattern: Pattern, strength: float, force: bool = False,
+             progress: Progress | None = None) -> tuple[Filter | None, np.ndarray]:
+    """The filter for this scan and the filtered scan, without sharpening."""
+    def make():
+        chosen = plan(image, pattern, Settings(strength), force)
+        return chosen, image if chosen is None else apply_filter(image, chosen, progress)
+    return _once(image, ("filtered", _signature(pattern), strength, force), make)
+
+
 def method_used(pattern: Pattern, settings: Settings, force: bool = False) -> str:
     """"filter" or "reverse". Patterns without print dots always get the filter."""
     from . import reverse
@@ -584,14 +622,21 @@ def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings()
     if progress:
         progress(0.0)
     if settings.strength > 0 and (pattern.kind in ALGORITHMS or force and pattern.kind in FORCED):
-        found = joints.find(image, pattern)
+        scan = image
+        found = _once(scan, ("joints", _signature(pattern)), lambda: joints.find(scan, pattern))
         if found:
             whole, share = progress, 0.3 if settings.method == "filter" else 0.03
-            image = joints.mend(image, found, whole and (lambda done: whole(share * done)))
+            image = _once(scan, ("mended", found), lambda: joints.mend(
+                scan, found, whole and (lambda done: whole(share * done))))
             progress = whole and (lambda done: whole(share + (1 - share) * done))
     if method_used(pattern, settings, force) == "reverse":
         from . import reverse
         return reverse.process(image, pattern, settings, force, progress)
+    if not settings.sharpen:
+        result = filtered(image, pattern, settings.strength, force, progress)[1]
+        if progress:
+            progress(1.0)
+        return result
     chosen = plan(image, pattern, settings, force)
     if chosen is None:
         return image

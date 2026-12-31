@@ -66,6 +66,18 @@ def test_faint_dots_are_enough(whole):
     assert joints.find(same, patterns.detect(same)) is None
 
 
+def test_the_graphics_card_puts_back_the_same_rows(whole, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from descreen import card
+    scan, _ = damaged(whole, .012)
+    found = joints.find(scan, patterns.detect(scan))
+    monkeypatch.setattr(card, "device", lambda: None)
+    wanted = joints.mend(scan, found)
+    monkeypatch.setattr(card, "device", lambda: torch.device("cpu"))
+    got = joints.mend(scan, found)
+    assert card.used and np.abs(got.astype(int) - wanted).max() <= 1
+
+
 def test_the_whole_way(whole):
     scan, line = damaged(whole, .012)
     steps = []

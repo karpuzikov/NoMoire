@@ -142,7 +142,7 @@ class Reader:
         return round(group.u * self.size), round(group.v * self.size)
 
     def expected(self, spectrum):
-        """The shares of the tones, and for each group its waves, computed from the dot waves."""
+        """The tone, and for each group its waves, computed from the dot waves."""
         tone = self.read(spectrum, 0, 0, 0, 0, self.level).real.clip(0, 1)
         less = 1 / (tone + FLOOR)
         waves = {}
@@ -165,7 +165,7 @@ class Reader:
                     wave = wave * self.shift(off)
                 found.append(wave)
             groups.append(found)
-        return self.hats(tone), groups
+        return tone, groups
 
     def shift(self, off):
         """Moves a wave by whole bins of the spectrum."""
@@ -177,6 +177,38 @@ class Reader:
         """Share of each entry of TONES in a tone: a straight line between neighbours."""
         at = np.interp(tone, TONES, np.arange(len(TONES)))
         return np.clip(1 - np.abs(at[None] - np.arange(len(TONES)).reshape(-1, *[1] * tone.ndim)), 0, 1).astype(np.float32)
+
+
+def beside(hats):
+    """What `sums` needs of the shares of the tones (.. x tone x pixel). A tone lies between two entries
+    of TONES, so only neighbouring entries ever meet at a pixel."""
+    return hats, hats * hats, hats[..., :-1, :] * hats[..., 1:, :]
+
+
+def sums(shares, waves, real, join=np.concatenate):
+    """The sums for the fit of real (.. x pixel) by waves (.. x mixture x pixel), each with a strength for
+    every tone. The arrays can be NumPy's or PyTorch's; `join` is its concatenate. `equations` puts the
+    sums together."""
+    def over(share, wave):
+        both, half = share @ join([wave.real, wave.imag], -2).swapaxes(-1, -2), wave.shape[-2]
+        return both[..., :half] + 1j * both[..., half:]
+    hats, same, neighbours = shares
+    one, other = np.triu_indices(waves.shape[-2])            # the other pairs are the same, mirrored
+    pairs = waves[..., one, :].conj() * waves[..., other, :]
+    return (over(same, pairs), over(neighbours, pairs), over(hats, waves.conj() * real[..., None, :]),
+            (abs(real) ** 2).sum(-1))
+
+
+def equations(same, neighbours, right, power):
+    """The left and the right side of the fit for one channel, and the power of the wave."""
+    tones, count = right.shape
+    left = np.zeros((count, tones, count, tones), np.complex64)
+    t = np.arange(tones)
+    for pair, (one, other) in enumerate(zip(*np.triu_indices(count))):
+        for a, b, turn in ((one, other, np.asarray), (other, one, np.conj)):
+            left[a, t, b, t] = turn(same[:, pair])
+            left[a, t[:-1], b, t[1:]] = left[a, t[1:], b, t[:-1]] = turn(neighbours[:, pair])
+    return left.reshape(count * tones, -1), right.T.reshape(-1), power
 
 
 def measure(found: Mixtures, image: np.ndarray, result: np.ndarray | None = None) -> Mixtures | None:
@@ -193,19 +225,18 @@ def measure(found: Mixtures, image: np.ndarray, result: np.ndarray | None = None
 
     def look(place):
         y, x = place
-        sums = {}
+        found_here = {}
         for c in range(channels):
             spectrum = fft.rfft2(image[y:y + size, x:x + size, c].astype(np.float32) / top)
             seen = spectrum if result is image else fft.rfft2(result[y:y + size, x:x + size, c].astype(np.float32) / top)
-            hats, groups = reader.expected(spectrum)
-            hats = hats[:, inner, inner]
+            tone, groups = reader.expected(spectrum)
+            shares = beside(reader.hats(tone[inner, inner].ravel()))
             for n, (group, waves) in enumerate(zip(found.groups, groups)):
                 real = reader.read(seen, *reader.place(group), group.u, group.v, reader.follow)[inner, inner].ravel()
                 weight = 1 / (np.abs(real) + .004)        # letters and edges must not decide
-                basis = np.concatenate([hats * reader.seen_from(group, wave)[inner, inner] for wave in waves]).reshape(len(waves) * len(hats), -1) * weight
-                real = real * weight
-                sums[c, n] = basis.conj() @ basis.T, basis.conj() @ real, (np.abs(real) ** 2).sum()
-        return sums
+                waves = np.stack([reader.seen_from(group, wave)[inner, inner].ravel() * weight for wave in waves])
+                found_here[c, n] = sums(shares, waves, real * weight)
+        return found_here
 
     ys, xs = (range(0, s - size + 1, size // 2) for s in (h, w))
     places = [(y, x) for y in ys for x in xs]
@@ -215,8 +246,8 @@ def measure(found: Mixtures, image: np.ndarray, result: np.ndarray | None = None
     if total is None:
         total = {}
         with ThreadPoolExecutor(patterns.workers()) as pool:
-            for sums in pool.map(look, places):
-                for key, new in sums.items():
+            for one in pool.map(look, places):
+                for key, new in one.items():
                     total[key] = [a + b for a, b in zip(total[key], new)] if key in total else list(new)
     tones = len(TONES)
     count_of = len(places) * (reader.small - 2 * skip) ** 2
@@ -226,7 +257,7 @@ def measure(found: Mixtures, image: np.ndarray, result: np.ndarray | None = None
         count = len(group.mixtures)
         fits = np.zeros((channels, count * tones), np.complex64)
         for c in range(channels):
-            left, right, power = total[c, n]
+            left, right, power = equations(*total[c, n])
             size_of = np.repeat([np.trace(left[k:k + tones, k:k + tones]).real / tones
                                  for k in range(0, count * tones, tones)], tones) + 1e-12
             # Overlapping layers of ink give strengths of about 1 to 3. Large ones would only fit chance.
@@ -245,8 +276,8 @@ def measure(found: Mixtures, image: np.ndarray, result: np.ndarray | None = None
 def subtract(reader: Reader, spectrum, channel: int, target=None, share: float = 1.0):
     """Removes the calculated mixtures from the spectrum of a block (or from `target`, made from it)."""
     target = spectrum if target is None else target
-    hats, groups = reader.expected(spectrum)
-    hats = hats.reshape(len(hats), -1)
+    tone, groups = reader.expected(spectrum)
+    hats = reader.hats(tone.ravel())
     for group, waves, strength in zip(reader.found.groups, groups, reader.found.strengths):
         curves = (share * strength[channel].reshape(len(waves), -1)).astype(np.complex64)
         total = sum((curve @ hats).reshape(wave.shape) * wave for curve, wave in zip(curves, waves) if curve.any())

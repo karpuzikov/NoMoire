@@ -70,10 +70,17 @@ def _comb(gains: np.ndarray, least: int) -> tuple[float, float, float] | None:
     h = len(gains)
     gains = gains - np.median(gains)
     above = np.clip(gains, 0, None) / (1.48 * np.median(np.abs(gains)) + 1e-3)
+    beyond = np.append(above, 0)
     best = None
     for spacing in np.arange(least, h / 2.5, .25):
         teeth = np.arange(int(np.ceil(h / spacing)))
         rows = np.rint(np.arange(int(spacing))[:, None] + teeth * spacing).astype(int)
+        # No comb can be worth more than all it touches, so most of them need no closer look.
+        most = beyond[np.minimum(rows, h)].sum(1) / np.sqrt((rows < h).sum(1))
+        worth = np.flatnonzero(most * 1.000001 > (best[0] if best else -1))
+        if not len(worth):
+            continue
+        rows = rows[worth]
         inside = rows < h
         heights = np.where(inside, above[np.minimum(rows, h - 1)], np.nan)
         shown = np.nanmedian(heights, axis=1, keepdims=True)
@@ -81,7 +88,7 @@ def _comb(gains: np.ndarray, least: int) -> tuple[float, float, float] | None:
         value = np.nansum(np.minimum(heights, 2 * shown), axis=1) / np.sqrt(inside.sum(1))
         n = int(value.argmax())
         if best is None or value[n] > best[0]:
-            best = float(value[n]), float(spacing), float(n)
+            best = float(value[n]), float(spacing), float(worth[n])
     return best
 
 
@@ -304,19 +311,23 @@ def mend(image: np.ndarray, joints: Joints, tell=None) -> np.ndarray:
         known, _, usual = _examples(part, line, across)
         return examples, known, usual
 
-    total, weight = np.zeros((count, w, 2, channels), np.float32), np.zeros((w, 1, 1), np.float32)
+    weight = np.zeros((w, 1, 1), np.float32)
     for x in starts:
         weight[x:x + wide] += share
     work = [(k, x) for k in range(count) for x in starts]
-    ahead = 2 * workers()
-    with ThreadPoolExecutor(workers()) as pool:
-        for n in range(0, len(work), ahead):
-            for (k, x), (examples, known, usual) in zip(work[n:n + ahead], pool.map(piece, work[n:n + ahead])):
-                weights = _learn(*examples, everywhere)          # matrix products: outside the pool
-                made = np.stack([known[..., c] @ weights[c] for c in range(channels)], 2) + usual
-                total[k, x:x + wide] += made * share
-            if tell:
-                tell(min(1.0, (n + ahead) / len(work)))
+    from . import card
+    total = card.attempt(card.lost_rows, out, lines, work, wide, beside, everywhere, share[:, 0, 0], tones, tell)
+    if total is None:
+        total = np.zeros((count, w, 2, channels), np.float32)
+        ahead = 2 * workers()
+        with ThreadPoolExecutor(workers()) as pool:
+            for n in range(0, len(work), ahead):
+                for (k, x), (examples, known, usual) in zip(work[n:n + ahead], pool.map(piece, work[n:n + ahead])):
+                    weights = _learn(*examples, everywhere)          # matrix products: outside the pool
+                    made = np.stack([known[..., c] @ weights[c] for c in range(channels)], 2) + usual
+                    total[k, x:x + wide] += made * share
+                if tell:
+                    tell(min(1.0, (n + ahead) / len(work)))
     made = np.clip(total / weight / tones + .5, 0, top).astype(image.dtype)
     for k, line in enumerate(lines):
         for o in (0, 1):

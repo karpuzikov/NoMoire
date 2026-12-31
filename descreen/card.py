@@ -11,11 +11,11 @@ from threading import Thread
 
 import numpy as np
 
-from . import mixtures
+from . import joints, mixtures
 
 NEEDS = 1.5e9        # bytes of free memory on the card
-BLOCKS = 4           # of the picture, filtered together
-SAMPLES = 16         # places on the page, measured together
+SAMPLES = 8          # places on the page, measured together
+ROWS = 24            # pieces of lost rows, calculated together
 used = False         # whether the last step ran on the card
 
 
@@ -111,13 +111,16 @@ class Reader(mixtures.Reader):
             return down[:, None] * across
         return self.once(("shift", *off), make)
 
+    def between(self, tone):
+        """Which entry of TONES lies below a tone, and how far the tone is on the way to the next one."""
+        low = (self.torch.searchsorted(self.tones, tone.contiguous(), right=True) - 1).clamp(0, len(self.tones) - 2)
+        return low, (tone - self.tones[low]) / (self.tones[low + 1] - self.tones[low])
+
     def hats(self, tone):
-        """Share of each entry of TONES in a tone, along a new first dimension."""
-        torch, last = self.torch, len(self.tones) - 1
-        low = (torch.searchsorted(self.tones, tone.contiguous(), right=True) - 1).clamp(0, last - 1)
-        at = low + (tone - self.tones[low]) / (self.tones[low + 1] - self.tones[low])
-        steps = torch.arange(last + 1, device=self.device).view(-1, *[1] * tone.ndim)
-        return (1 - (at[None] - steps).abs()).clamp(0, 1)
+        """Share of each entry of TONES in a tone, along a new dimension before the last."""
+        low, part = self.between(tone)
+        steps = self.torch.arange(len(self.tones), device=self.device)[:, None]
+        return (1 - ((low + part)[..., None, :] - steps).abs()).clamp(0, 1)
 
 
 def _picture(torch, image, device):
@@ -145,31 +148,39 @@ def measure(device, found, image, result, places, size, inner) -> dict:
         some = places[start:start + SAMPLES]
         spectrum = spectra(scan, some)
         seen = spectrum if made is scan else spectra(made, some)
-        hats, groups = reader.expected(spectrum)
-        hats = hats[..., inner, inner]
+        tone, groups = reader.expected(spectrum)
+
+        def lined_up(wave):          # channel, place, pixel
+            return wave[..., inner, inner].transpose(0, 1).flatten(2)
+        shares = mixtures.beside(reader.hats(lined_up(tone)))
         for n, (group, waves) in enumerate(zip(found.groups, groups)):
-            real = reader.read(seen, *reader.place(group), group.u, group.v, reader.follow)[..., inner, inner]
+            real = lined_up(reader.read(seen, *reader.place(group), group.u, group.v, reader.follow))
             weight = 1 / (real.abs() + .004)
-            basis = torch.cat([hats * (reader.seen_from(group, wave)[..., inner, inner] * weight) for wave in waves])
-            basis = basis.permute(2, 0, 1, 3, 4).reshape(channels, len(basis), -1)       # channel, curve point, pixel
-            real = (real * weight).transpose(0, 1).reshape(channels, -1, 1)
-            new = basis.conj() @ basis.mT, (basis.conj() @ real)[..., 0], (real.abs() ** 2).sum((1, 2))
+            waves = torch.stack([lined_up(reader.seen_from(group, wave)) * weight for wave in waves], 2)
+            # Place by place: the card multiplies many small tables far faster than one long one.
+            new = [part.sum(1) for part in mixtures.sums(shares, waves, real * weight, torch.cat)]
             total[n] = [a + b for a, b in zip(total[n], new)] if n in total else list(new)
     total = {n: [a.cpu().numpy() for a in sums] for n, sums in total.items()}
     return {(c, n): [a[c] for a in sums] for n, sums in total.items() for c in range(channels)}
 
 
 def subtract(reader, spectrum, target, strengths):
-    hats, groups = reader.expected(spectrum)
-    for group, waves, strength in zip(reader.found.groups, groups, strengths):
+    """strengths: for each group and mixture its strength and the step to the next tone, one channel after
+    the other, or None if it is zero everywhere."""
+    tone, groups = reader.expected(spectrum)
+    low, part = reader.between(tone)
+    low = low + len(reader.tones) * reader.torch.arange(tone.shape[1], device=reader.device)[:, None, None]
+    for group, waves, curves in zip(reader.found.groups, groups, strengths):
         total = 0
-        for curve, wave in zip(strength, waves):         # curve: tone, channel
-            total = total + (curve[:, None, :, None, None] * hats).sum(0) * wave
-        reader.write(target, total, *reader.place(group))
+        for curve, wave in zip(curves, waves):
+            if curve is not None:
+                total = total + (curve[0][low] + part * curve[1][low]) * wave
+        if curves.count(None) < len(curves):
+            reader.write(target, total, *reader.place(group))
 
 
 def apply_filter(device, image, chosen, scan, size, pad, response, softer, grey, rows_of, progress):
-    """engine.apply_filter for a stack of blocks at a time."""
+    """engine.apply_filter for all channels of a block at a time."""
     import torch
     h, w, channels = image.shape
     step = size - 2 * pad
@@ -183,7 +194,11 @@ def apply_filter(device, image, chosen, scan, size, pad, response, softer, grey,
         softer, grey = put(softer), put(grey).view(1, 3, 1, 1)
     if chosen.mixtures:
         reader = Reader(chosen.mixtures, size, device)
-        strengths = [put((share * s.reshape(channels, len(g.mixtures), -1)).transpose(1, 2, 0).astype(np.complex64))
+
+        def curve(strength):         # channel x tone
+            steps = np.diff(strength, axis=1, append=strength[:, -1:])
+            return tuple(put((share * a).astype(np.complex64).ravel()) for a in (strength, steps)) if strength.any() else None
+        strengths = [[curve(mixture) for mixture in s.reshape(channels, len(g.mixtures), -1).transpose(1, 0, 2)]
                      for g, s in zip(chosen.mixtures.groups, chosen.mixtures.strengths)]
     down = {y: put(rows_of(y, h))[:, None] for y in range(0, h, step)}
     across = {x: put(rows_of(x, w))[None] for x in range(0, w, step)}
@@ -193,8 +208,10 @@ def apply_filter(device, image, chosen, scan, size, pad, response, softer, grey,
     def spectra(picture, some):
         return torch.fft.rfft2(torch.stack([picture[:, down[y], across[x]] for y, x in some]).float() / top)
 
-    for start in range(0, len(places), BLOCKS):
-        some = places[start:start + BLOCKS]
+    # One block at a time is as fast as several, and several do not fit beside other programs: Windows
+    # then moves them to the main memory without a word, which takes ten times as long.
+    for number, place in enumerate(places, 1):
+        some = [place]
         parts = spectra(picture, some)
         if chosen.mixtures:
             subtract(reader, parts if dotted is None else spectra(dotted, some), parts, strengths)
@@ -207,5 +224,54 @@ def apply_filter(device, image, chosen, scan, size, pad, response, softer, grey,
             target = out[:, y:y + step, x:x + step]
             target[...] = part[:, :target.shape[1], :target.shape[2]]
         if progress:
-            progress(min(1.0, (start + BLOCKS) / len(places)))
+            progress(number / len(places))
     return out.permute(1, 2, 0).cpu().numpy().astype(image.dtype)
+
+
+def lost_rows(device, page, lines, work, wide, beside, everywhere, share, tones, tell):
+    """The heavy part of joints.mend: joint x column x (lost row, the one below) x channel, each piece
+    times its `share`. `page` already has room for the lost rows."""
+    import torch
+    put = lambda array, kind=None: torch.as_tensor(np.ascontiguousarray(array), dtype=kind, device=device)
+    h, w, channels = page.shape
+    reach = joints.REACH
+    page = _picture(torch, page, device).float() * float(tones)
+    columns = torch.arange(w, device=device)
+    where = put(lines + np.arange(len(lines))[:, None], torch.long)         # of the lost rows
+    row = lambda at: at.clamp(0, h - 1)
+    ends = [page[:, row(where + o), columns] for o in (-1, 2)]
+    for o in (0, 1):                                                        # they are not known yet
+        inside = (where + o >= 0) & (where + o < h)
+        page[:, (where + o)[inside], columns.expand_as(where)[inside]] = ((ends[0] * (2 - o) + ends[1] * (o + 1)) / 3)[:, inside]
+    around, across = put(joints.AROUND), torch.arange(-reach, reach + 1, device=device)
+    start, share = put(everywhere), put(share, torch.float32)[:, None, None]      # channel, known pixel, wanted pixel
+    beside = put(beside)
+    total = torch.zeros(len(lines), w, 2, channels, device=device)
+
+    def known(rows, cols):           # channel, piece, place, known pixel
+        found = page[:, row(rows[..., None, None] + around[:, None]), (cols[..., None, None] + across).clamp(0, w - 1)].flatten(-2)
+        usual = found.mean(-1, keepdim=True)
+        return found - usual, usual
+
+    for first in range(0, len(work), ROWS):
+        some = work[first:first + ROWS]
+        joint, left = (put(np.array(part)) for part in zip(*some))
+        cols = left[:, None] + torch.arange(wide, device=device)            # piece, column
+        line = where[joint[:, None], cols]
+        rows = (line[:, None] + beside[:, None]).flatten(1)                 # piece, place
+        there = cols[:, None].expand(-1, len(beside), -1).flatten(1)
+        x, usual = known(rows, there)
+        y = torch.stack([page[:, row(rows + o), there] for o in (0, 1)], -1) - usual
+        inside = ((rows > reach) & (rows < h - reach - 2)).float()
+        same = inside / ((x ** 2).mean((0, 3)) + 20).sqrt()                 # lettering does not decide
+        x, y = x * same[..., None], y * same[..., None]
+        square = x.mT @ x
+        square.diagonal(dim1=-2, dim2=-1).add_(.1 * inside.sum(1)[:, None])
+        start_here = start[:, None]
+        weights = torch.linalg.solve(square, x.mT @ (y - x @ start_here)) + start_here
+        near, usual = known(line, cols)
+        made = ((near @ weights + usual).permute(1, 2, 3, 0) * share)       # piece, column, row, channel
+        total.index_put_((joint[:, None].expand_as(cols), cols), made, accumulate=True)
+        if tell:
+            tell(min(1.0, (first + ROWS) / len(work)))
+    return total.cpu().numpy()

@@ -249,3 +249,87 @@ def test_command_line_and_window(tmp_path, scan, monkeypatch):
     assert files.scans_in(tmp_path) == [source]         # results are not taken for new scans
     assert np.array_equal(files.load(tmp_path / "clean" / "scan_clean_reverse.png").pixels, 255 - small)
     window.close()
+
+
+def test_short_formulas_have_the_right_slopes():
+    """Against the plain formulas, whose slopes PyTorch finds itself."""
+    import torch
+    torch.manual_seed(0)
+    fast, F = reverse._formulas(torch), torch.nn.functional
+    double = lambda *shape: torch.rand(*shape, dtype=torch.float64).mul_(.9).add_(.05).requires_grad_()
+    x, grid, absorb, paper = double(2, 3, 12, 14), double(2, 1, 12, 14), double(4, 3), double(1, 3, 1, 1)
+    inks = [double(2, 1, 12, 14) for _ in range(4)]
+
+    def rough(x):
+        return (((x[..., 2:, :] - 2 * x[..., 1:-1, :] + x[..., :-2, :]) ** 2).mean()
+                + ((x[..., :, 2:] - 2 * x[..., :, 1:-1] + x[..., :, :-2]) ** 2).mean()
+                + 2 * ((x[..., 1:, 1:] - x[..., 1:, :-1] - x[..., :-1, 1:] + x[..., :-1, :-1]) ** 2).mean())
+
+    def light(*inks):
+        out = paper
+        for a, share in zip(inks, absorb):
+            out = out * (1 - a * share.view(1, 3, 1, 1))
+        return F.avg_pool2d(out, 2)
+    pairs = [(fast.dots(inks[0], grid, .1), torch.sigmoid(torch.log(torch.expm1(inks[0] / .1))
+                                                          - torch.log(-torch.expm1((inks[0] - 1) / .1)) - grid / .1), inks[:1]),
+             (fast.light(paper, absorb, 2, *inks), light(*inks), inks),
+             (fast.finer(x), F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False), [x]),
+             (fast.encode(x / 40), torch.where(x / 40 < .0031308, x / 40 * 12.92, 1.055 * (x / 40) ** (1 / 2.4) - .055), [x]),
+             (fast.decode(x / 4), torch.where(x / 4 < .04045, x / 4 / 12.92, ((x / 4 + .055) / 1.055) ** 2.4), [x]),
+             (fast.roughness(x), rough(x), [x])]
+    for mine, plain, of in pairs:
+        weight = torch.rand_like(plain)
+        assert torch.allclose(mine, plain, atol=1e-7)
+        for a, b in zip(torch.autograd.grad((mine * weight).sum(), of), torch.autograd.grad((plain * weight).sum(), of)):
+            assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_a_piece_solved_in_halves_looks_the_same(scan, pattern, restored, monkeypatch):
+    """That is what happens while other programs fill the graphics card."""
+    monkeypatch.setattr(reverse, "_roomy", lambda torch, part: part.shape[2] * part.shape[3] < 300 ** 2)
+    halves = engine.process(scan.copy(), pattern, engine.Settings(method="reverse"))
+    assert np.abs(halves.astype(int) - restored).max() <= 4
+
+
+def test_the_cards_own_program_is_the_same_formula(tmp_path, monkeypatch):
+    """PROGRAM is compiled for the processor here, and compared with the long way."""
+    import ctypes
+    import shutil
+    import subprocess
+
+    import torch
+    if not shutil.which("g++"):
+        pytest.skip("needs g++")
+    loops = "\n".join(f"""extern "C" void run_{name}(int w, int h, {kinds}) {{
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {{ blockIdx = {{x, y}}; {name}({names}); }} }}"""
+                      for name, kinds, names in (
+        ("draw", "float* a, float* b, float* c, int* d, float* e, float* f, int g, int i, int j, double s", "a, b, c, d, e, f, g, i, j, s"),
+        ("leave", "float* a, float* b, float* c, int* d, float* e, float* f, float* k, float* l, int g, int i, int j, double s",
+         "a, b, c, d, e, f, k, l, g, i, j, s")))
+    (tmp_path / "program.cpp").write_text("""#include <cmath>
+        #define __device__
+        #define __forceinline__ inline
+        #define __global__
+        struct Place { int x, y; };
+        static Place blockIdx, threadIdx = {0, 0}, blockDim = {1, 1};
+        """ + reverse.PROGRAM + loops)
+    subprocess.run(["g++", "-O1", "-shared", "-fPIC", tmp_path / "program.cpp", "-o", tmp_path / "program.so"], check=True)
+    library = ctypes.CDLL(str(tmp_path / "program.so"))
+
+    def run(kernel, w, h, *arguments):
+        kernel(w, h, *(ctypes.c_void_p(a.data_ptr()) if isinstance(a, torch.Tensor)
+                       else ctypes.c_double(a) if isinstance(a, float) else a for a in arguments))
+    printed = reverse._printed(torch, run, library.run_draw, library.run_leave)
+    torch.manual_seed(1)
+    printer = reverse.Printer(torch, torch.device("cpu"), .28, paper=torch.tensor([2., 1.8, 1.5]), black=torch.full((3,), -4.))
+    printer.fixed_lens = .7, .3
+    start, clear, wanted = torch.rand(1, 4, 50, 62), torch.randn(1, 3, 5, 6), torch.rand(1, 3, 50, 62)
+    start[..., :9], start[..., -9:] = 0, 1
+    grids, results = [(ink, torch.rand(1, 1, 100, 124)) for ink in (1, 3, 0)], []
+    for program in (None, printed):
+        monkeypatch.setattr(reverse, "_program", lambda torch, program=program: program)
+        c, shown = start.clone().requires_grad_(), clear.clone().requires_grad_()
+        seen = printer.scan(c, grids, .1, shown)
+        results.append((seen.detach(), *torch.autograd.grad(((seen - wanted) ** 2).mean(), (c, shown))))
+    for plain, mine in zip(*results):
+        assert (plain - mine).abs().max() < 1e-5 * plain.abs().max()

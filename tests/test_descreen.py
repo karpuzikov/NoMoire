@@ -139,7 +139,7 @@ def test_blocks_leave_no_seams():
 def test_keeps_detail_coarser_than_the_dots():
     chosen = engine.plan(EXAMPLES[patterns.UNDERSAMPLED](), patterns.detect(EXAMPLES[patterns.UNDERSAMPLED]()))
     f = np.linspace(0.02, 0.24, 40)
-    kept = [chosen.response(q * np.sin(t), q * np.cos(t)) for q in f for t in (0.4, 1.1, 2.0)]
+    kept = [chosen.response(np.array([[q * np.sin(t)]]), np.array([[q * np.cos(t)]]))[0, 0] for q in f for t in (0.4, 1.1, 2.0)]
     assert np.median(kept) > 0.9
 
 
@@ -424,6 +424,7 @@ def test_the_graphics_card_gives_the_same_picture(scan, monkeypatch):
     wanted = engine.process(scan, pattern)
     assert not card.used
     monkeypatch.setattr(card, "device", lambda: torch.device("cpu"))      # the same steps, on what is there
+    engine._kept.clear()
     steps = []
     got = engine.process(scan, pattern, progress=steps.append)
     assert card.used and steps[-1] == 1.0
@@ -631,3 +632,17 @@ def test_cuts_draw_no_lines_beside_slanted_letters():
     free, _ = engine._worth(half, cut, 0.003, None)
     held, _ = engine._worth(half, cut, 0.003, 0.28)
     assert (held[0].depth if held else 0) < free[0].depth
+
+
+def test_both_modes_share_the_first_steps(scan, monkeypatch):
+    pattern = patterns.detect(scan)
+    page, plans = scan.copy(), []
+    plan = engine.plan
+    monkeypatch.setattr(engine, "plan", lambda *a, **k: plans.append(1) or plan(*a, **k))
+    usual = engine.process(page, pattern)
+    chosen, same = engine.filtered(page, pattern, 1.0)
+    assert same is usual and len(plans) == 1
+    assert engine.filtered(page, pattern, 1.5)[1] is not usual and len(plans) == 2
+    number = id(page)
+    del page, usual, same
+    assert number not in engine._kept          # nothing is kept longer than the scan

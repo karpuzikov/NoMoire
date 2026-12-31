@@ -10,13 +10,15 @@ masks, no edge detection and no special areas.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import cache
 from itertools import permutations
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from scipy import fft
-from scipy.ndimage import gaussian_filter, zoom
+from scipy.ndimage import gaussian_filter
 
 from . import engine, grain, patterns
 from .patterns import Pattern
@@ -27,8 +29,8 @@ C, M, Y, K = range(4)
 INKS = np.array([[.05, .62, .86], [.84, .10, .45], [.97, .88, .10], [.14, .13, .13]])
 LUMA = np.array([.299, .587, .114])
 SMOOTH = 0.3       # weight of the smoothness of the picture
-BLOCK, EDGE = 448, 32
-LARGE, LARGE_NEEDS = 1088, 2.5e9   # a graphics card is fastest with large pieces, if it has this much free memory
+BLOCK, EDGE = 448, 32              # size of a piece on the processor, and how far neighbours reach into each other
+LARGE, NEEDS = 1088, 2100          # a graphics card is fastest with large pieces; bytes of its memory for each pixel
 SPLIT = 2          # points per pixel, each way, at which dots are drawn
 
 
@@ -223,30 +225,277 @@ def _spread() -> np.ndarray:
 SPREAD = _spread()
 
 
-def thresholds(part: np.ndarray, screens: list[Screen], frequency: float) -> list[tuple[int, np.ndarray]]:
-    """The grid of thresholds of each ink, read from where its dots really are."""
+def _smooth(torch, x, size: float):
+    """The same as scipy's gaussian_filter for a stack of planes (N x H x W), on any device."""
+    reach = int(4 * size + .5)
+    at = torch.arange(-reach, reach + 1, device=x.device, dtype=torch.float64)
+    k = torch.exp(-at * at / 2 / size ** 2)
+    k = (k / k.sum()).float()
+    x = x[:, None]
+    for side, shape in ((2, (1, 1, -1, 1)), (3, (1, 1, 1, -1))):
+        n = x.shape[side]
+        mirrored = torch.arange(-reach, n + reach, device=x.device) % (2 * n)
+        x = x.index_select(side, torch.minimum(mirrored, 2 * n - 1 - mirrored))
+        x = torch.nn.functional.conv2d(x, k.view(shape))
+    return x[:, 0]
+
+
+def thresholds(torch, part, screens: list[Screen], frequency: float) -> list[tuple]:
+    """The grid of thresholds of each ink for `part` (H x W x 3), read from where its dots really are."""
     h, w = part.shape[:2]
-    y, x = np.mgrid[:h, :w].astype(np.float32)
-    fine = ((np.arange(max(h, w) * SPLIT) + .5) / SPLIT - .5).astype(np.float32)
+    y, x = (torch.arange(n, device=part.device, dtype=torch.float32) for n in (h, w))
+    fine_y, fine_x = (((torch.arange(n * SPLIT, device=part.device) + .5) / SPLIT - .5) for n in (h, w))
+    spread = torch.tensor(SPREAD, device=part.device)
     near, far = 4.0 / frequency, 16.0 / frequency
+
+    def turning(across, down, sign):
+        """A wave as its two halves, real and imaginary."""
+        turn = sign * 2 * np.pi * (down[:, None] + across[None])
+        return torch.cos(turn), torch.sin(turn)
+
     out = []
     for screen in screens:
-        dark = 1 - part @ screen.weights.astype(np.float32)
-        dark = dark - gaussian_filter(dark, 2 / frequency)
+        dark = 1 - part @ torch.tensor(screen.weights, dtype=torch.float32, device=part.device)
+        dark = dark - _smooth(torch, dark[None], 2 / frequency)[0]
         wave = 0
         for u, v in screen.peaks:
-            turn = dark * np.exp(-2j * np.pi * (u * x + v * y)).astype(np.complex64)
-            def smooth(size):
-                return gaussian_filter(turn.real, size) + 1j * gaussian_filter(turn.imag, size)
-            seen = smooth(near) + .15 * smooth(far)      # where an ink is absent, its surroundings count
-            seen = zoom(seen.real, SPLIT, order=1, grid_mode=True, mode="nearest") \
-                + 1j * zoom(seen.imag, SPLIT, order=1, grid_mode=True, mode="nearest")
-            carrier = np.exp(2j * np.pi * v * fine[:h * SPLIT])[:, None] * np.exp(2j * np.pi * u * fine[:w * SPLIT])[None]
-            wave = wave + (seen / np.maximum(np.abs(seen), 1e-9) * carrier).real
-        at = np.clip(wave / 4 + .5, 0, 1) * 4095.99
-        low = at.astype(int)
-        out.append((screen.ink, (1 - (SPREAD[low] + (at - low) * (SPREAD[low + 1] - SPREAD[low]))).astype(np.float32)))
+            turn = dark * torch.stack(turning(u * x, v * y, -1))
+            # Where an ink is absent, its surroundings count.
+            seen = _smooth(torch, turn, near) + .15 * _smooth(torch, turn, far)
+            seen = torch.nn.functional.interpolate(seen[None], scale_factor=SPLIT, mode="bilinear", align_corners=False)[0]
+            size = torch.hypot(seen[0], seen[1]).clamp_min(1e-9)
+            real, imaginary = turning(u * fine_x, v * fine_y, 1)
+            wave = wave + (seen[0] * real - seen[1] * imaginary) / size
+        at = (wave / 4 + .5).clamp(0, 1) * 4095.99
+        low = at.long()
+        grid = 1 - (spread[low] + (at - low) * (spread[low + 1] - spread[low]))
+        out.append((screen.ink, grid[None, None]))
     return out
+
+
+@cache
+def _formulas(torch):
+    """The formulas that every step needs, each with its slope written out. PyTorch finds the same slopes
+    by itself, but passes over the memory several times as often."""
+    F, Function = torch.nn.functional, torch.autograd.Function
+
+    class Dots(Function):
+        """sigmoid(log(expm1(c / soft)) - log(-expm1((c - 1) / soft)) - grid / soft)"""
+        @staticmethod
+        def forward(ctx, c, grid, soft):
+            a, b = torch.expm1(c / soft), (c - 1).div_(soft).expm1_().neg_()
+            dots = a / torch.addcmul(a, b, torch.exp(grid / soft))
+            ctx.save_for_backward(a, b, dots)
+            ctx.soft = soft
+            return dots
+
+        @staticmethod
+        def backward(ctx, slope):
+            a, b, dots = ctx.saved_tensors
+            return (1 / a).add_(1 / b).mul_(dots).mul_(1 - dots).mul_(slope).div_(ctx.soft), None, None
+
+    class Light(Function):
+        """What the inks leave of the light of the paper, averaged over squares of `split` points."""
+        @staticmethod
+        def forward(ctx, paper, absorb, split, *amounts):
+            light, one = paper, paper.new_ones(())
+            for a, share in zip(amounts, absorb):
+                light = light * torch.addcmul(one, a, share.view(1, 3, 1, 1), value=-1)
+            ctx.save_for_backward(light, absorb, *amounts)
+            ctx.split = split
+            return F.avg_pool2d(light, split) if split > 1 else light
+
+        @staticmethod
+        def backward(ctx, slope):
+            light, absorb, *amounts = ctx.saved_tensors
+            if ctx.split > 1:
+                slope = F.interpolate(slope / ctx.split ** 2, scale_factor=ctx.split, mode="nearest")
+            slope = slope * light
+            return None, None, None, *((slope / (a - 1 / share.view(1, 3, 1, 1))).sum(1, keepdim=True)
+                                       for a, share in zip(amounts, absorb))
+
+    def gather(slope):
+        """Slopes at the points between the pixels, brought back to the pixels."""
+        n, share = slope.shape[1], slope.new_tensor([.25, .75, .75, .25])
+        slope = F.pad(slope, (1, 1, 1, 1), mode="replicate")
+        slope = F.conv2d(slope, share.view(1, 1, 1, 4).expand(n, 1, 1, 4), stride=(1, 2), groups=n)
+        return F.conv2d(slope, share.view(1, 1, 4, 1).expand(n, 1, 4, 1), stride=(2, 1), groups=n)
+
+    class Finer(Function):
+        """Twice as many points each way, with even steps between the pixels."""
+        @staticmethod
+        def forward(ctx, x):
+            return F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+
+        @staticmethod
+        def backward(ctx, slope):
+            return gather(slope)
+
+    class Encode(Function):
+        @staticmethod
+        def forward(ctx, light):
+            straight, power = light < .0031308, light.clamp_min(1e-6).pow_(1 / 2.4).mul_(1.055)
+            ctx.save_for_backward(light, power, straight)
+            return torch.where(straight, light * 12.92, power - .055)
+
+        @staticmethod
+        def backward(ctx, slope):
+            light, power, straight = ctx.saved_tensors
+            return torch.where(straight, 12.92, power / light / 2.4).mul_(slope)
+
+    class Decode(Function):
+        @staticmethod
+        def forward(ctx, v):
+            straight, base = v < .04045, v.clamp_min(0).add_(.055).div_(1.055)
+            power = base ** 1.4
+            ctx.save_for_backward(power, straight)
+            return torch.where(straight, v / 12.92, power * base)
+
+        @staticmethod
+        def backward(ctx, slope):
+            power, straight = ctx.saved_tensors
+            return torch.where(straight, 1 / 12.92, power * (2.4 / 1.055)).mul_(slope)
+
+    class Roughness(Function):
+        """How much the picture bends: down, across and diagonally."""
+        @staticmethod
+        def forward(ctx, x):
+            slope, total = torch.zeros_like(x), 0
+            for side in (-2, -1):
+                n = x.shape[side]
+                first, middle, last = (slice(0, n - 2), slice(1, n - 1), slice(2, n))
+                part = (lambda t, at: t[..., at, :]) if side == -2 else (lambda t, at: t[..., at])
+                bend = (part(x, last) + part(x, first)).sub_(part(x, middle), alpha=2)
+                total = total + (bend * bend).mean()
+                bend.mul_(2 / bend.numel())
+                part(slope, first).add_(bend)
+                part(slope, last).add_(bend)
+                part(slope, middle).sub_(bend, alpha=2)
+            bend = x[..., 1:, 1:] - x[..., 1:, :-1]
+            bend.sub_(x[..., :-1, 1:]).add_(x[..., :-1, :-1])
+            total = total + 2 * (bend * bend).mean()
+            bend.mul_(4 / bend.numel())
+            slope[..., 1:, 1:].add_(bend)
+            slope[..., :-1, :-1].add_(bend)
+            slope[..., 1:, :-1].sub_(bend)
+            slope[..., :-1, 1:].sub_(bend)
+            ctx.save_for_backward(slope)
+            return total
+
+        @staticmethod
+        def backward(ctx, by):
+            return ctx.saved_tensors[0] * by
+
+    return SimpleNamespace(**{f.__name__.lower(): f.apply for f in (Dots, Light, Finer, Encode, Decode, Roughness)},
+                           gather=gather)
+
+
+# The part of the chain at the drawn points: ink amounts between the pixels, dots, light through the inks.
+# It is what Printer.scan does without it, step by step, but a card does it here in one go for each point,
+# instead of passing over its memory for every sign in the formula. `leave` also gives the slopes.
+PROGRAM = """
+#define HERE __device__ __forceinline__
+HERE float between(const float* c, int x, int y, int w, int h) {
+    int x0 = x / 2, y0 = y / 2, x1 = x & 1 ? x0 + 1 : x0 - 1, y1 = y & 1 ? y0 + 1 : y0 - 1;
+    x1 = x1 < 0 ? 0 : x1 >= w ? w - 1 : x1;
+    y1 = y1 < 0 ? 0 : y1 >= h ? h - 1 : y1;
+    return .75f * (.75f * c[y0 * w + x0] + .25f * c[y0 * w + x1]) + .25f * (.75f * c[y1 * w + x0] + .25f * c[y1 * w + x1]);
+}
+// The share a[i] of the paper that each ink covers at a point. With slopes: by the amount, and by how clearly the dots show.
+HERE void cover(const float* c, const float* grid, const float* shown, const int* inks, int grids, float soft,
+                int x, int y, int w, int h, float* a, float* by_amount, float* by_shown) {
+    long at = (long)y * 2 * w + x, points = 4L * w * h;
+    const float least = 1e-4f, most = 1 - 1e-4f;
+    for (int i = 0; i < 4; i++) {
+        float v = between(c + (long)i * w * h, x, y, w, h);
+        by_amount[i] = v >= least && v <= most;
+        a[i] = v < least ? least : v > most ? most : v;
+    }
+    for (int n = 0; n < grids; n++) {
+        int i = inks[n];
+        float v = a[i], p = expm1f(v / soft), q = -expm1f((v - 1) / soft);
+        float dots = p / (p + q * expf(grid[n * points + at] / soft)), clear = shown[n * points + at];
+        by_shown[n] = dots - v;
+        by_amount[i] *= 1 - clear + clear * (1 / p + 1 / q) * dots * (1 - dots) / soft;
+        a[i] = v + clear * (dots - v);
+    }
+}
+extern "C" __global__ void draw(const float* c, const float* grid, const float* shown, const int* inks, const float* colours,
+                                float* out, int grids, int w, int h, double soft) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float sum[3] = {0, 0, 0}, a[4], d[4], s[4];
+    for (int k = 0; k < 4; k++) {
+        cover(c, grid, shown, inks, grids, (float)soft, 2 * x + (k & 1), 2 * y + (k >> 1), w, h, a, d, s);
+        for (int j = 0; j < 3; j++) {
+            float light = colours[j];
+            for (int i = 0; i < 4; i++) light *= 1 - a[i] * colours[3 + 3 * i + j];
+            sum[j] += light;
+        }
+    }
+    for (int j = 0; j < 3; j++) out[((long)j * h + y) * w + x] = sum[j] / 4;
+}
+extern "C" __global__ void leave(const float* c, const float* grid, const float* shown, const int* inks, const float* colours,
+                                 const float* slope, float* by_c, float* by_clear, int grids, int w, int h, double soft) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= 2 * w || y >= 2 * h) return;
+    float a[4], d[4], s[4], by_a[4] = {0, 0, 0, 0};
+    cover(c, grid, shown, inks, grids, (float)soft, x, y, w, h, a, d, s);
+    for (int j = 0; j < 3; j++) {
+        float light = colours[j] * slope[((long)j * h + y / 2) * w + x / 2] / 4;
+        for (int i = 0; i < 4; i++) light *= 1 - a[i] * colours[3 + 3 * i + j];
+        for (int i = 0; i < 4; i++) by_a[i] -= light * colours[3 + 3 * i + j] / (1 - a[i] * colours[3 + 3 * i + j]);
+    }
+    long at = (long)y * 2 * w + x, points = 4L * w * h;
+    for (int n = 0; n < grids; n++) by_clear[n * points + at] = by_a[inks[n]] * s[n];
+    for (int i = 0; i < 4; i++) by_c[i * points + at] = by_a[i] * d[i];
+}
+"""
+
+
+@cache
+def _program(torch):
+    """PROGRAM, ready for the graphics card, or None where this PyTorch or card cannot take it."""
+    if not torch.cuda.is_available():
+        return None
+    try:
+        from torch.utils import cpp_extension
+        home = cpp_extension.CUDA_HOME
+        cpp_extension.CUDA_HOME = home or str(Path(torch.__file__).parent)   # no installed CUDA is needed, but PyTorch asks
+        try:
+            draw, leave = (torch.cuda._compile_kernel(PROGRAM, name) for name in ("draw", "leave"))
+        finally:
+            cpp_extension.CUDA_HOME = home
+    except Exception:            # an inner part of PyTorch, which may change; the long way gives the same picture
+        return None
+
+    def run(kernel, w, h, *arguments):
+        kernel(grid=(-(-w // 16), -(-h // 16), 1), block=(16, 16, 1), args=list(arguments))
+    return _printed(torch, run, draw, leave)
+
+
+def _printed(torch, run, draw, leave):
+    class Printed(torch.autograd.Function):
+        """Light of the paper for each pixel from ink amounts and from how clearly the dots show."""
+        @staticmethod
+        def forward(ctx, c, shown, grid, inks, colours, soft):
+            h, w = c.shape[2:]
+            c, shown = c.contiguous(), shown.contiguous()
+            ctx.save_for_backward(c, shown, grid, inks, colours)
+            ctx.soft = float(soft)
+            out = torch.empty(1, 3, h, w, device=c.device)
+            run(draw, w, h, c, grid, shown, inks, colours, out, len(inks), w, h, ctx.soft)
+            return out
+
+        @staticmethod
+        def backward(ctx, slope):
+            c, shown, grid, inks, colours = ctx.saved_tensors
+            h, w = c.shape[2:]
+            by_c, by_shown = torch.empty(1, 4, 2 * h, 2 * w, device=c.device), torch.empty_like(shown)
+            run(leave, 2 * w, 2 * h, c, grid, shown, inks, colours, slope.contiguous(), by_c, by_shown,
+                len(inks), w, h, ctx.soft)
+            return _formulas(torch).gather(by_c), by_shown, None, None, None, None
+    return Printed.apply
 
 
 class Printer:
@@ -261,8 +510,10 @@ class Printer:
         self.inks = self.start.clone() if inks is None else inks
         self.paper, self.black = paper, black
         self.lens = torch.tensor([blur, sharp], device=device)
+        self.sheet = self.stack = None      # colours and grids as PROGRAM takes them
         self.fixed_lens = None       # plain numbers once learned: no waiting for the graphics card
         self.luma = torch.tensor(LUMA, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        self.fast = _formulas(torch)
 
     def blur(self, x, size):
         if size in self.kernels:
@@ -280,19 +531,43 @@ class Printer:
         return self.F.conv2d(x, k.view(1, 1, -1, 1).expand(n, 1, -1, 1), groups=n)
 
     def encode(self, light):
-        return self.torch.where(light < .0031308, light * 12.92, 1.055 * light.clamp_min(1e-6) ** (1 / 2.4) - .055)
+        return self.fast.encode(light)
 
     def decode(self, v):
-        return self.torch.where(v < .04045, v / 12.92, ((v.clamp_min(0) + .055) / 1.055) ** 2.4)
+        return self.fast.decode(v)
 
-    def colour(self, amounts, points=False):
-        """Light from paper under layers of ink. Ink on black is hardly darker than black alone."""
+    def enlarge(self, x, shape):
+        """Even steps between a few cells: the same as F.interpolate, whose slope is slow on graphics cards."""
+        sides = []
+        for cells, points in zip(x.shape[2:], shape):
+            if (cells, points) not in self.kernels:
+                at = ((self.torch.arange(points, device=self.device) + .5) * cells / points - .5).clamp(0, cells - 1)
+                away = (at[:, None] - self.torch.arange(cells, device=self.device)).abs()
+                self.kernels[cells, points] = (1 - away).clamp_min(0)
+            sides.append(self.kernels[cells, points])
+        return sides[0] @ x @ sides[1].T
+
+    def colour(self, amounts, split=1):
+        """Light from paper under layers of ink, averaged over squares of `split` points.
+        Ink on black is hardly darker than black alone."""
+        black = self.torch.sigmoid(self.black).view(1, 3, 1, 1)
+        if self.fixed_lens:          # nothing is learned about the inks any more
+            paper = self.torch.sigmoid(self.paper).view(1, 3, 1, 1)
+            return black + (1 - black) * self.fast.light(paper, self.torch.sigmoid(self.inks), split, *amounts)
         absorb = self.torch.sigmoid(self.inks)
         light = self.torch.sigmoid(self.paper).view(1, 3, 1, 1)
         for i in range(4):
             light = light * (1 - amounts[i] * absorb[i].view(1, 3, 1, 1))
-        black = self.torch.sigmoid(self.black).view(1, 3, 1, 1)
-        return black + (1 - black) * light
+        light = black + (1 - black) * light
+        return self.F.avg_pool2d(light, split) if split > 1 else light
+
+    def cover(self, c, grids, soft, shown):
+        """The share of the paper that each ink covers at the drawn points."""
+        amounts = list(self.fast.finer(c).clamp(1e-4, 1 - 1e-4).split(1, 1))
+        for n, (ink, grid) in enumerate(grids):
+            dots = self.fast.dots(amounts[ink], grid, soft)
+            amounts[ink] = dots if shown is None else self.torch.lerp(amounts[ink], dots, shown[:, n:n + 1])
+        return amounts
 
     def scan(self, c, grids, soft, shown=None):
         """Dots with slightly soft edges that cover exactly the share c, then the scanner.
@@ -300,24 +575,23 @@ class Printer:
         `shown` says how clearly the dots of each grid stand out: 1 for sharp dots, 0 for an even tint.
         """
         torch = self.torch
-        up = self.F.interpolate(c, scale_factor=SPLIT, mode="bilinear", align_corners=False).clamp(1e-4, 1 - 1e-4)
-        amounts = [up[:, i:i + 1] for i in range(4)]
+        points = [SPLIT * n for n in c.shape[2:]]
         if shown is not None:
-            shown = self.F.interpolate(torch.sigmoid(shown), up.shape[2:], mode="bilinear", align_corners=False)
-        for n, (ink, grid) in enumerate(grids):
-            u = amounts[ink] / soft
-            level = torch.log(torch.expm1(u)) - torch.log(-torch.expm1(u - 1 / soft))
-            dots = torch.sigmoid(level - grid / soft)
-            amounts[ink] = dots if shown is None else amounts[ink] + shown[:, n:n + 1] * (dots - amounts[ink])
+            shown = self.enlarge(torch.sigmoid(shown), points)
+        printed = _program(torch) if shown is not None and len(c) == 1 and self.fixed_lens else None
+        if printed:
+            if self.sheet is None:
+                self.sheet = torch.cat([torch.sigmoid(self.paper)[None], torch.sigmoid(self.inks)]).contiguous()
+            if self.stack is None or self.stack[0] is not grids:
+                self.stack = (grids, torch.cat([grid for _, grid in grids], 1).contiguous(),
+                              torch.tensor([ink for ink, _ in grids], dtype=torch.int32, device=self.device))
+            black = torch.sigmoid(self.black).view(1, 3, 1, 1)
+            light = black + (1 - black) * printed(c, shown, *self.stack[1:], self.sheet, soft)
+        else:
+            light = self.colour(self.cover(c, grids, soft, shown), SPLIT)
         spread, sharp = self.fixed_lens or (self.lens[0].clamp(.3, 2), self.lens[1].clamp(0, 3))
-        seen = self.encode(self.blur(self.F.avg_pool2d(self.colour(amounts), SPLIT), spread))
+        seen = self.encode(self.blur(light, spread))
         return seen + sharp * (seen - self.blur(seen, 1.0))
-
-
-def _roughness(x):
-    return (((x[..., 2:, :] - 2 * x[..., 1:-1, :] + x[..., :-2, :]) ** 2).mean()
-            + ((x[..., :, 2:] - 2 * x[..., :, 1:-1] + x[..., :, :-2]) ** 2).mean()
-            + 2 * ((x[..., 1:, 1:] - x[..., 1:, :-1] - x[..., :-1, 1:] + x[..., :-1, :-1]) ** 2).mean())
 
 
 def solve(printer: Printer, part, grids, steps: int, smooth: float, learn: bool = False, check=None):
@@ -348,8 +622,9 @@ def solve(printer: Printer, part, grids, steps: int, smooth: float, learn: bool 
         done = max(0, (step - warm) / (steps - warm))
         adam.param_groups[0]["lr"] = .12 * (1 - .85 * done)
         c = torch.sigmoid(z)
-        flat = printer.colour([c[:, i:i + 1] for i in range(4)])
-        loss = smooth * scale * _roughness(c) + SMOOTH_COLOUR * scale * smooth / SMOOTH * _roughness(printer.encode(flat))
+        flat = printer.colour(c.split(1, 1))
+        rough = printer.fast.roughness
+        loss = smooth * scale * rough(c) + SMOOTH_COLOUR * scale * smooth / SMOOTH * rough(printer.encode(flat))
         if step < warm:
             loss = loss + 3 * ((printer.encode(printer.blur(flat, 1.1 / f)) - wide) ** 2).mean()
         else:
@@ -374,7 +649,7 @@ def solve(printer: Printer, part, grids, steps: int, smooth: float, learn: bool 
         printer.fixed_lens = float(printer.lens[0].clamp(.3, 2)), float(printer.lens[1].clamp(0, 3))
     with torch.no_grad():
         c = torch.sigmoid(z)
-        return printer.encode(printer.colour([c[:, i:i + 1] for i in range(4)]))
+        return printer.encode(printer.colour(c.split(1, 1)))
 
 
 SMOOTH_COLOUR = 1.0
@@ -400,8 +675,10 @@ def _calibrate(torch, device, frequency, whole, candidates, no_dot_colour, steps
     black = np.clip(to_light(np.quantile(whole[::7, ::7].reshape(-1, 3), .0005, axis=0)), .0005, .05)
     black = torch.logit(torch.tensor(black, dtype=torch.float32, device=device))
     parts = [whole[y:y + size, x:x + size] for y, x in (places[i] for i in chosen)]
-    grids = _stack(torch, device, [thresholds(p, candidates[0], frequency) for p in parts])
-    batch = torch.tensor(np.stack(parts), dtype=torch.float32, device=device).permute(0, 3, 1, 2)
+    batch = torch.tensor(np.stack(parts), dtype=torch.float32, device=device)
+    each = [thresholds(torch, part, candidates[0], frequency) for part in batch]
+    grids = [(ink, torch.cat([one[n][1] for one in each])) for n, (ink, _) in enumerate(each[0])]
+    batch = batch.permute(0, 3, 1, 2)
 
     def attempt(screens, steps, start, share):
         printer = Printer(torch, device, frequency, paper=paper.clone(), black=black.clone(),
@@ -418,21 +695,13 @@ def _calibrate(torch, device, frequency, whole, candidates, no_dot_colour, steps
     return attempt(best, steps, .7, .3), best
 
 
-def _stack(torch, device, many):
-    return [(many[0][i][0], torch.tensor(np.stack([m[i][1] for m in many])[:, None], device=device))
-            for i in range(len(many[0]))]
-
-
 def handles(pattern: Pattern, force: bool = False) -> bool:
     """Whether the scan has print dots to reverse."""
     return bool(pattern.main) and (pattern.kind in KINDS or (force and pattern.kind in engine.FORCED))
 
 
-def prepare(small: np.ndarray, pattern: Pattern, steps: int, check=None, on_grids=None):
-    """Everything that is decided once for the page: the dot grids, inks, paper and scanner.
-
-    `on_grids` is told the grids and the picture as soon as they are known, before the inks are.
-    """
+def prepare(small: np.ndarray, pattern: Pattern, steps: int, check=None):
+    """Everything that is decided once for the page: the dot grids, inks, paper and scanner."""
     torch = _torch()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     candidates = find_screens(small, pattern)
@@ -440,8 +709,6 @@ def prepare(small: np.ndarray, pattern: Pattern, steps: int, check=None, on_grid
     if small.shape[2] == 1:
         candidates = [[replace(s, weights=np.ones(3) / 3) for s in c] for c in candidates]
     no_dot_colour = max(np.abs(s.weights - s.weights.mean()).max() for s in candidates[0]) < .06
-    if on_grids:
-        on_grids(candidates[0], whole)
     printer, screens = _calibrate(torch, device, pattern.main.frequency, whole, candidates, no_dot_colour, steps,
                                   check or (lambda done: None))
     return printer, screens, whole
@@ -451,13 +718,45 @@ def process(image: np.ndarray, pattern: Pattern, settings: engine.Settings = eng
             force: bool = False, progress=None, steps: int = 240) -> np.ndarray:
     """Reverse the print of a complete scan. A scan without a dot grid is returned as the same object."""
     torch = _torch()
-    roomy = torch.cuda.is_available() and torch.cuda.mem_get_info()[0] > LARGE_NEEDS
-    for size in (LARGE, BLOCK, 256) if roomy else (BLOCK, 256):     # smaller pieces if the graphics card is busy
+    try:
+        return _process(image, pattern, settings, force, progress, steps, LARGE if torch.cuda.is_available() else BLOCK)
+    except torch.cuda.OutOfMemoryError as error:
+        raise RuntimeError("The graphics card has too little free memory. Close other programs that use it "
+                           "and try again.") from error
+
+
+def _roomy(torch, part) -> bool:
+    """Whether the card has room to solve this piece. Windows would otherwise use the far slower main memory."""
+    if part.device.type != "cuda":
+        return True
+    free = torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    return free > NEEDS * part.shape[2] * part.shape[3]
+
+
+def _solve_piece(printer, part, grids, steps, smooth, check):
+    """Solves one piece, in halves while other programs leave too little memory on the card."""
+    torch = printer.torch
+    side = 2 if part.shape[2] >= part.shape[3] else 3
+    middle = part.shape[side] // 2
+    small = middle < 128
+    if small or _roomy(torch, part):
         try:
-            return _process(image, pattern, settings, force, progress, steps, size)
+            return solve(printer, part, grids, steps, smooth, check=check)
         except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-    raise RuntimeError("The graphics card has too little free memory. Close other programs that use it and try again.")
+            if small:
+                raise
+    torch.cuda.empty_cache()          # after the error is forgotten, for it holds on to the memory
+    halves = []
+    for n, (first, size) in enumerate(((0, middle + EDGE), (middle - EDGE, part.shape[side] - middle + EDGE))):
+        halves.append(_solve_piece(printer, part.narrow(side, first, size),
+                                   [(ink, grid.narrow(side, first * SPLIT, size * SPLIT)) for ink, grid in grids],
+                                   steps, smooth, lambda done: check((n + done) / 2)))
+    ramp = torch.tensor(_ramp(4 * EDGE)[:2 * EDGE], device=part.device)     # how much the second half counts where both are
+    ramp = ramp.view(1, 1, -1, 1) if side == 2 else ramp.view(1, 1, 1, -1)
+    one, two = halves
+    both = torch.lerp(one.narrow(side, middle - EDGE, 2 * EDGE), two.narrow(side, 0, 2 * EDGE), ramp)
+    return torch.cat([one.narrow(side, 0, middle - EDGE), both,
+                      two.narrow(side, 2 * EDGE, two.shape[side] - 2 * EDGE)], side)
 
 
 def _ramp(size) -> np.ndarray:
@@ -474,8 +773,7 @@ def _process(image, pattern, settings, force, progress, steps, size) -> np.ndarr
     torch = _torch()
     tell = progress or (lambda done: None)
     tell(0.0)
-    chosen = engine.plan(image, pattern, engine.Settings(settings.strength), force)
-    usual = engine.apply_filter(image, chosen)
+    chosen, usual = engine.filtered(image, pattern, settings.strength, force)
     tell(.03)
     top = np.iinfo(image.dtype).max
     reduce = 1                              # dots of very fine scans are drawn with fewer pixels
@@ -491,35 +789,17 @@ def _process(image, pattern, settings, force, progress, steps, size) -> np.ndarr
     share = np.outer(_ramp(tall), _ramp(wide))[..., None]
     smooth = SMOOTH * settings.strength ** 2
 
-    pool, ready = ThreadPoolExecutor(patterns.workers()), {}
-
-    def start(n):
-        y, x = places[n]
-        ready[n] = pool.submit(thresholds, full[y:y + tall, x:x + wide], *found)
-
-    def on_grids(screens, whole):            # the processor draws the grids while the inks are being found
-        nonlocal full, found
-        full = np.pad(whole, ((EDGE, EDGE + rows), (EDGE, EDGE + columns), (0, 0)), mode="symmetric")
-        found = screens, grids.main.frequency
-        for n in range(min(patterns.workers(), len(places))):
-            start(n)
-
-    full = found = None
-    try:
-        printer, screens, _ = prepare(small, grids, steps, lambda d: tell(.05 + .1 * d), on_grids)
-        out = np.zeros_like(full)
-        weight = np.zeros(full.shape[:2] + (1,), np.float32)
-        for n, (y, x) in enumerate(places):
-            waves = [(s.ink, grid) for s, (_, grid) in zip(screens, ready.pop(n).result())]
-            if n + patterns.workers() < len(places):
-                start(n + patterns.workers())
-            part = torch.tensor(full[y:y + tall, x:x + wide], device=printer.device).permute(2, 0, 1)[None]
-            got = solve(printer, part, _stack(torch, printer.device, [waves]), steps, smooth,
-                        check=lambda d: tell(.15 + .82 * (n + d) / len(places)))
-            out[y:y + tall, x:x + wide] += got[0].permute(1, 2, 0).cpu().numpy() * share
-            weight[y:y + tall, x:x + wide] += share
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    printer, screens, whole = prepare(small, grids, steps, lambda d: tell(.05 + .1 * d))
+    full = np.pad(whole, ((EDGE, EDGE + rows), (EDGE, EDGE + columns), (0, 0)), mode="symmetric")
+    out = np.zeros_like(full)
+    weight = np.zeros(full.shape[:2] + (1,), np.float32)
+    for n, (y, x) in enumerate(places):
+        part = torch.tensor(full[y:y + tall, x:x + wide], device=printer.device)
+        waves = thresholds(torch, part, screens, grids.main.frequency)
+        got = _solve_piece(printer, part.permute(2, 0, 1)[None], waves, steps, smooth,
+                           lambda d: tell(.15 + .82 * (n + d) / len(places)))
+        out[y:y + tall, x:x + wide] += got[0].permute(1, 2, 0).cpu().numpy() * share
+        weight[y:y + tall, x:x + wide] += share
     out = (out / np.maximum(weight, 1e-6))[EDGE:EDGE + h, EDGE:EDGE + w]
     if small.shape[2] == 1:
         out = out.mean(2, keepdims=True)
