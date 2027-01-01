@@ -2,11 +2,15 @@
 
 **Version: 0.19.0 - Under construction ⚠️**
 
-Removes print dots and moiré from scans.
+This app removes scan moiré from pictures.
 
-**[Download](https://github.com/karpuzikov/NoMoire/releases/latest)** the `.pyw` file and double-click it. Needs Windows and Python 3.11 or newer. The first start downloads what it needs.
+Printed pictures are made of tiny dots. Scanning them often leaves those dots, or wavy patterns and stripes, all over the image.
 
-1. **Select scans** or **Select folder**, or drop them on the window.
-2. Pick **Filter** (takes seconds), **Reverse print** (slower, runs the printing process backwards) or **Both**.
-3. Click **Remove moiré**.
-4. Click **Save**. The cleaned copy goes into a `clean` folder beside the scan. Your original is never changed.
+**How it works:** the app scans the picture to detect the halftone pattern, then applies the matching filter to the whole picture. Your original file is never changed.
+
+## How to use it
+
+1. **[Download](https://github.com/karpuzikov/NoMoire/releases/latest)** the `.pyw` file and double-click it. You need Windows and Python 3.11 or newer. The first start downloads the rest.
+2. **Select scans** or **Select folder**, or drop them on the window.
+3. Click **Remove moiré**. The default **Filter** mode takes seconds. **Reverse print** is a slower alternative that works the printing process backwards.
+4. Click **Save**. By default the cleaned copy goes into a `clean` folder beside your scan.
