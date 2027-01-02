@@ -295,11 +295,7 @@ class CompareView(QWidget):
         left, right = (side.value() for side in self.sides)
         for name, clip in ((left, QRectF(0, 0, line, height)), (right, QRectF(line, 0, self.width() - line, height))):
             painter.setClipRect(clip)
-            # A result can be a few rows larger: each lost row of the scan is put back. It is never stretched.
-            shown = self.images[name]
-            target = QRectF(origin.x() - (shown.width() - image.width()) // 2 * scale,
-                            origin.y() - (shown.height() - image.height()) // 2 * scale,
-                            shown.width() * scale, shown.height() * scale)
+            target = QRectF(origin.x(), origin.y(), image.width() * scale, image.height() * scale)
             small = scale * self.devicePixelRatioF() < 1
             painter.drawImage(target, self._reduced(name, scale) if small else self.images[name])
         painter.setClipping(False)
@@ -413,7 +409,7 @@ class Job(QThread):
             seconds = time.perf_counter() - began
             where = reverse.device_name() if method == "reverse" else "graphics card" if card.used else "processor"
             self.log.write("  nothing to remove" if result is scan.pixels else
-                           f"  {NAMES[method]} took {seconds:.1f} s on the {where}{restored(scan.pixels, result)}")
+                           f"  {NAMES[method]} took {seconds:.1f} s on the {where}")
             yield method, result, seconds
 
     def run(self):
@@ -479,11 +475,6 @@ class Job(QThread):
                 self.log.write(traceback.format_exc())
                 self.item.emit(i, f"✕ Failed: {places.reason(error)}")
         self.finished_batch.emit(saved, skipped, unknown, failed)
-
-
-def restored(scan, result) -> str:
-    rows = sum(result.shape[:2]) - sum(scan.shape[:2])
-    return f", {rows} lost row{'s' * (rows > 1)} put back" if rows else ""
 
 
 def count(scans: int) -> str:
@@ -1053,8 +1044,7 @@ class Window(QMainWindow):
         self.view.set_result(method, to_qimage(replace(self.scan, pixels=result)))
         self.save_buttons[method].setEnabled(True)
         self.times.append(f"✓ {NAMES[method]}: {seconds:.1f} s"
-                          + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else "")
-                          + restored(self.scan.pixels, result))
+                          + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else ""))
 
     def on_finished(self):
         text = "\n".join(self.times) or "– No pattern to remove"

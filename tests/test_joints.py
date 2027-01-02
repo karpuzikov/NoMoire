@@ -82,24 +82,4 @@ def test_the_whole_way(whole):
     scan, line = damaged(whole, .012)
     steps = []
     result = engine.process(scan, patterns.detect(scan), progress=steps.append)
-    assert result.shape == whole.shape and steps[-1] == pytest.approx(1) and steps == sorted(steps)
-
-
-def test_a_larger_result_is_shown_at_its_own_size(whole):
-    pytest.importorskip("PySide6")
-    from PySide6.QtWidgets import QApplication
-    from descreen import app, files
-    QApplication.instance() or QApplication([])
-    scan, _ = damaged(whole, 0)
-    view = app.CompareView()
-    view.resize(700, 500)
-    view.show_scan(app.to_qimage(files.Scan(scan, "RGB")))
-    view.set_result("filter", app.to_qimage(files.Scan(whole, "RGB")))
-    view.zoom, view.split = 1.0, 0.0
-    shown = view.grab().toImage().convertToFormat(app.QImage.Format_RGB888)
-    seen = np.frombuffer(shown.constBits(), np.uint8).reshape(shown.height(), -1)[:, :3 * shown.width()].reshape(shown.height(), -1, 3)
-    # Every pixel on screen is one pixel of the result.
-    part = seen[80:200, 300:500]
-    assert any((whole[y:y + 120, x:x + 200] == part).all()
-               for y in range(500, 700) for x in range(400, 600) if (whole[y, x] == part[0, 0]).all())
-    assert app.restored(scan, whole) == f", {len(whole) - len(scan)} lost rows put back"
+    assert result.shape == scan.shape and steps[-1] == pytest.approx(1) and steps == sorted(steps)

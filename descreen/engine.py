@@ -626,7 +626,11 @@ def method_used(pattern: Pattern, settings: Settings, force: bool = False) -> st
 
 def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
             force: bool = False, progress: Progress | None = None) -> np.ndarray:
-    """Descreen a complete scan. A scan without moiré is returned as the same object."""
+    """Descreen a complete scan. The result has its size. A scan without moiré is returned as the same object."""
+    return joints.fit(_process(image, pattern, settings, force, progress), image.shape)
+
+
+def _process(image, pattern, settings, force, progress) -> np.ndarray:
     if progress:
         progress(0.0)
     if settings.strength > 0 and (pattern.kind in ALGORITHMS or force and pattern.kind in FORCED):

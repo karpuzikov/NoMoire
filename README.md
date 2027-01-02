@@ -1,6 +1,6 @@
 # Scan Moiré Removal
 
-**Version: 0.19.0 - Under construction ⚠️**
+**Version: 0.19.1 - Under construction ⚠️**
 
 This app removes scan moiré from pictures.
 

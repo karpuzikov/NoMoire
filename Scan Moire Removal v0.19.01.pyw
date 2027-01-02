@@ -18,7 +18,7 @@ PARTS = {}
 
 # ------------------------------------------------------------ descreen
 PARTS['descreen'] = r'''"""Scan moiré removal: detects which pattern a scan has and applies the descreen made for it."""
-__version__ = "0.19.0"
+__version__ = "0.19.1"
 '''
 
 
@@ -320,11 +320,7 @@ class CompareView(QWidget):
         left, right = (side.value() for side in self.sides)
         for name, clip in ((left, QRectF(0, 0, line, height)), (right, QRectF(line, 0, self.width() - line, height))):
             painter.setClipRect(clip)
-            # A result can be a few rows larger: each lost row of the scan is put back. It is never stretched.
-            shown = self.images[name]
-            target = QRectF(origin.x() - (shown.width() - image.width()) // 2 * scale,
-                            origin.y() - (shown.height() - image.height()) // 2 * scale,
-                            shown.width() * scale, shown.height() * scale)
+            target = QRectF(origin.x(), origin.y(), image.width() * scale, image.height() * scale)
             small = scale * self.devicePixelRatioF() < 1
             painter.drawImage(target, self._reduced(name, scale) if small else self.images[name])
         painter.setClipping(False)
@@ -438,7 +434,7 @@ class Job(QThread):
             seconds = time.perf_counter() - began
             where = reverse.device_name() if method == "reverse" else "graphics card" if card.used else "processor"
             self.log.write("  nothing to remove" if result is scan.pixels else
-                           f"  {NAMES[method]} took {seconds:.1f} s on the {where}{restored(scan.pixels, result)}")
+                           f"  {NAMES[method]} took {seconds:.1f} s on the {where}")
             yield method, result, seconds
 
     def run(self):
@@ -504,11 +500,6 @@ class Job(QThread):
                 self.log.write(traceback.format_exc())
                 self.item.emit(i, f"✕ Failed: {places.reason(error)}")
         self.finished_batch.emit(saved, skipped, unknown, failed)
-
-
-def restored(scan, result) -> str:
-    rows = sum(result.shape[:2]) - sum(scan.shape[:2])
-    return f", {rows} lost row{'s' * (rows > 1)} put back" if rows else ""
 
 
 def count(scans: int) -> str:
@@ -1078,8 +1069,7 @@ class Window(QMainWindow):
         self.view.set_result(method, to_qimage(replace(self.scan, pixels=result)))
         self.save_buttons[method].setEnabled(True)
         self.times.append(f"✓ {NAMES[method]}: {seconds:.1f} s"
-                          + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else "")
-                          + restored(self.scan.pixels, result))
+                          + (f" on the {reverse.device_name()}" if method == "reverse" or card.used else ""))
 
     def on_finished(self):
         text = "\n".join(self.times) or "– No pattern to remove"
@@ -2124,7 +2114,11 @@ def method_used(pattern: Pattern, settings: Settings, force: bool = False) -> st
 
 def process(image: np.ndarray, pattern: Pattern, settings: Settings = Settings(),
             force: bool = False, progress: Progress | None = None) -> np.ndarray:
-    """Descreen a complete scan. A scan without moiré is returned as the same object."""
+    """Descreen a complete scan. The result has its size. A scan without moiré is returned as the same object."""
+    return joints.fit(_process(image, pattern, settings, force, progress), image.shape)
+
+
+def _process(image, pattern, settings, force, progress) -> np.ndarray:
     if progress:
         progress(0.0)
     if settings.strength > 0 and (pattern.kind in ALGORITHMS or force and pattern.kind in FORCED):
@@ -2393,7 +2387,8 @@ page, tilted if the scan was straightened later.
 
 Each lost row is inserted again, so everything below it returns to its place. Only that row and the
 one beside it, in which straightening has mixed both sides, are calculated from the rows around
-them. No other pixel changes. The page grows by one row for each joint.
+them. The page is then one row longer for each joint, so after the descreen it is brought back to the size of the scan (fit), which
+keeps every place within a pixel of where the scan has it.
 """
 from __future__ import annotations
 
@@ -2401,6 +2396,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
+from PIL import Image
 from scipy.ndimage import gaussian_filter1d
 
 from .patterns import Pattern, workers
@@ -2425,6 +2421,20 @@ class Joints:
         """First row below each joint, for every column: joints x columns."""
         slope = self.tilt * (np.arange(width) - width / 2)
         return np.rint(np.array(self.rows)[:, None] - slope).astype(int)
+
+
+def fit(page: np.ndarray, shape: tuple) -> np.ndarray:
+    """The page at this height and width again. Done after the descreen, when no fine dots are left to suffer from it."""
+    if page.shape == shape:
+        return page
+    top = np.iinfo(page.dtype).max
+
+    def one(c):
+        plane = Image.fromarray(page[..., c].astype(np.float32)).resize((shape[1], shape[0]), Image.Resampling.LANCZOS)
+        return np.clip(np.asarray(plane) + .5, 0, top).astype(page.dtype)
+
+    with ThreadPoolExecutor(workers()) as pool:
+        return np.stack(list(pool.map(one, range(page.shape[2]))), 2)
 
 
 def _turns(grey: np.ndarray, dots: np.ndarray) -> np.ndarray:

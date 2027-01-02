@@ -7,7 +7,8 @@ page, tilted if the scan was straightened later.
 
 Each lost row is inserted again, so everything below it returns to its place. Only that row and the
 one beside it, in which straightening has mixed both sides, are calculated from the rows around
-them. No other pixel changes. The page grows by one row for each joint.
+them. The page is then one row longer for each joint, so after the descreen it is brought back to the size of the scan (fit), which
+keeps every place within a pixel of where the scan has it.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
+from PIL import Image
 from scipy.ndimage import gaussian_filter1d
 
 from .patterns import Pattern, workers
@@ -39,6 +41,20 @@ class Joints:
         """First row below each joint, for every column: joints x columns."""
         slope = self.tilt * (np.arange(width) - width / 2)
         return np.rint(np.array(self.rows)[:, None] - slope).astype(int)
+
+
+def fit(page: np.ndarray, shape: tuple) -> np.ndarray:
+    """The page at this height and width again. Done after the descreen, when no fine dots are left to suffer from it."""
+    if page.shape == shape:
+        return page
+    top = np.iinfo(page.dtype).max
+
+    def one(c):
+        plane = Image.fromarray(page[..., c].astype(np.float32)).resize((shape[1], shape[0]), Image.Resampling.LANCZOS)
+        return np.clip(np.asarray(plane) + .5, 0, top).astype(page.dtype)
+
+    with ThreadPoolExecutor(workers()) as pool:
+        return np.stack(list(pool.map(one, range(page.shape[2]))), 2)
 
 
 def _turns(grey: np.ndarray, dots: np.ndarray) -> np.ndarray:
